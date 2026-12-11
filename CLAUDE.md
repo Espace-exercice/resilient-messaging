@@ -62,7 +62,7 @@ Ces décisions s'imposent à tous les livrables. Elles sont justifiées dans `do
 6. Chiffrement de bout en bout MLS (RFC 9420) : le serveur ne manipule que des contenus chiffrés.
 7. Jetons d'accès liés au terminal par DPoP (RFC 9449).
 8. Pointeurs High-Water Mark : le pointeur de remise est tenu par terminal, le pointeur de lecture par utilisateur. Seuls des pointeurs monotones sont stockés, jamais un statut par message et par destinataire.
-9. Pièces jointes : chiffrées sur le terminal avant envoi (clé de contenu propre à chaque pièce jointe, transmise dans le message MLS), puis téléversées directement vers S3 par URL pré-signée à usage unique. Les octets ne transitent jamais par les microservices. Le serveur contrôle la taille déclarée, le type déclaré et l'appartenance à la conversation, mais ne peut pas inspecter le contenu. Le téléchargement passe par une URL pré-signée de courte durée, délivrée après contrôle d'appartenance. Les objets non référencés par un message sont purgés automatiquement.
+9. Pièces jointes : chiffrées sur le terminal avant envoi (clé de contenu propre à chaque pièce jointe, transmise dans le message MLS), puis téléversées directement vers S3 par URL pré-signée à usage unique. Les octets ne transitent jamais par les microservices. Le serveur contrôle la taille déclarée, le type déclaré et l'appartenance à la conversation, mais ne peut pas inspecter le contenu. Le téléchargement passe par une URL pré-signée de courte durée, délivrée après contrôle d'appartenance. Les objets non référencés par un message sont purgés automatiquement. Un message qui référence une pièce jointe n'est acquitté qu'une fois l'objet chiffré présent et complet dans S3, ce qui aligne sa durabilité intra-régionale sur celle du message ; il n'est réputé durable au niveau régional qu'après réplication de l'objet, et le terminal émetteur conserve jusque-là une copie chiffrée de la pièce jointe.
 
 ### 3.4 Référentiel de nommage
 
@@ -86,6 +86,7 @@ Ces noms sont repris à l'identique dans les diagrammes, le texte et les contrat
 
 - Les contrats OpenAPI 3.1.0 et AsyncAPI 3.0.0 sont conformes à l'OWASP API Security Top 10 (2023) et font foi pour l'implémentation.
 - Chaque dépendance critique (Redis, Centrifugo, Kafka, PostgreSQL, Bastion / VPN) dispose d'un mode dégradé explicite, documenté dans la matrice FMEA de `docs/03-donnees-et-flux.md`.
+- En cas de tension entre un objectif de résilience et un choix technique initial, l'arbitrage privilégie la cohérence des objectifs de résilience : le choix technique est réexaminé, et la décision qui en résulte est tracée dans les documents concernés.
 
 ## 4. Objectifs chiffrés de référence
 
@@ -97,7 +98,8 @@ Ces noms sont repris à l'identique dans les diagrammes, le texte et les contrat
 | Latence de bout en bout | p99 < 200 ms |
 | Taille maximale d'un groupe | 500 membres |
 | Disponibilité | SLO 99,95 % ; SLA contractuel 99,9 % |
-| RPO | 0 jusqu'à la perte d'une zone de disponibilité ; ≤ 1 s en cas de perte d'une région |
+| RPO des données transactionnelles (messages, pointeurs, métadonnées) | 0 jusqu'à la perte d'une zone de disponibilité ; ≤ 1 s en cas de perte d'une région |
+| RPO des objets binaires (pièces jointes) | 0 jusqu'à la perte d'une zone de disponibilité ; ≤ 15 min en cas de perte d'une région (engagement de S3 Replication Time Control) |
 | RTO | < 10 s pour la promotion du primaire PostgreSQL ; ≤ 60 s pour la perte d'une zone ; ≤ 30 min pour la perte d'une région |
 | Pièces jointes | ≤ 100 Mio par fichier ; URL pré-signées valides 300 s ; purge des objets orphelins après 24 h |
 | Isolement d'un pod compromis | < 2 s (Falco eBPF) |
