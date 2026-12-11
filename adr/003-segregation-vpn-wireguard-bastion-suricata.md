@@ -2,7 +2,7 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Accepté (prompt 4) ; formalise le §3.1 de [CLAUDE.md](../CLAUDE.md) et DEC-08 de [02 — Architectures couplées](../docs/02-architectures-couplees.md) |
+| Statut | Accepté (prompt 4), révisé (prompt 5 : mesure du délai de révocation) ; formalise le §3.1 de [CLAUDE.md](../CLAUDE.md) et DEC-08 de [02 — Architectures couplées](../docs/02-architectures-couplees.md) |
 | Date | 2026-12-11 |
 | Documents liés | [01 — Cadrage et NFR](../docs/01-cadrage-et-nfr.md), [02 — Architectures couplées](../docs/02-architectures-couplees.md), [03 — Données et flux](../docs/03-donnees-et-flux.md), [04 — Sécurité, MITRE ATT&CK et FinOps](../docs/04-securite-mitre-finops.md) |
 
@@ -32,7 +32,7 @@ WireGuard n'authentifie que par clés publiques : il ne sait vérifier ni un cer
 
 | Option | Latence | Sécurité | FinOps | Complexité d'implémentation |
 | --- | --- | --- | --- | --- |
-| V1 | WireGuard dans le noyau, coût négligeable pour l'exploitation | Passerelle muette sans clé ; certificat et MFA exigés à chaque vacation ; clé volée inutilisable après 8 h et révocable en 5 s ; inspection en coupure | 2 c7g.medium et 2 m7g.large par région : 108 $ à Paris et 105 $ à Francfort par mois | Portail d'enrôlement à construire ou à adopter ; règles Suricata et revue des enregistrements à intégrer à l'exploitation |
+| V1 | WireGuard dans le noyau, coût négligeable pour l'exploitation | Passerelle muette sans clé ; certificat et MFA exigés à chaque vacation ; clé volée inutilisable après 8 h, tunnel rendu inutilisable en 5 s au plus après une révocation ; inspection en coupure | 2 c7g.medium et 2 m7g.large par région : 108 $ à Paris et 105 $ à Francfort par mois | Portail d'enrôlement à construire ou à adopter ; règles Suricata et revue des enregistrements à intégrer à l'exploitation |
 | V2 | Comparable à V1 | Ni certificat ni MFA ; clés de longue durée, révoquées à la main | Comparable à V1, sans portail | Simple, mais non conforme au §3.1 |
 | V3 | Protocole OpenVPN en espace utilisateur, débit inférieur à WireGuard | Certificat et MFA natifs ; point d'entrée géré par AWS ; inspection possible derrière le point d'entrée seulement | 2 associations × 730 h × 0,10 $ = 146 $ par mois et par région, hors frais par connexion | Service managé ; non conforme à l'exigence d'un VPN WireGuard |
 | V4 | Sans objet | Aucun port exposé ; contrôle par IAM ; pas d'inspection réseau par Suricata, toute la sécurité repose sur IAM | Sans coût de service | Non conforme : ni WireGuard ni inspection en coupure |
@@ -46,7 +46,7 @@ V1 est retenu (DEC-08) :
 2. Le portail enregistre une clé publique WireGuard générée sur le poste, valable 8 h. Les deux passerelles, dans deux AZ, la reçoivent par un flux qu'elles ouvrent vers le portail (F-36) : aucun flux n'est initié vers elles (FX-06).
 3. Le tunnel (F-27, UDP 51820) ne donne accès qu'au port SSH du Bastion, à travers Suricata en coupure (F-28). Le Bastion n'est joignable que par ce chemin et ne sort pas vers Internet (FX-05).
 4. Depuis le Bastion seulement, l'opérateur atteint les consoles et API d'administration (F-29, F-30) avec une identité nominative ; chaque session est enregistrée et scellée dans le journal d'audit WORM.
-5. Une signature Suricata de haute confiance rejette le paquet en coupure et déclenche la révocation automatique du pair WireGuard d'origine, en 5 s au plus, par un appel du répondeur du Bastion au portail (F-37) ([04](../docs/04-securite-mitre-finops.md), §3.8).
+5. Une signature Suricata de haute confiance rejette le paquet en coupure et déclenche la révocation de l'accès d'origine : le répondeur du Bastion bloque localement l'adresse de tunnel du pair et ferme ses sessions SSH, puis demande au portail le retrait du pair sur les deux passerelles (F-37, F-36). Le délai de 5 s au plus est mesuré entre l'événement de révocation et l'impossibilité effective d'utiliser le tunnel (NFR-SEC-16, [04](../docs/04-securite-mitre-finops.md), §3.8).
 
 ## Conséquences
 

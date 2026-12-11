@@ -66,6 +66,15 @@ info:
     Les compteurs sont partagés par toutes les instances de l'edge, dans
     les trois zones de disponibilité : ouvrir plusieurs terminaux ou
     atteindre plusieurs instances ne permet pas de dépasser les plafonds.
+    Le quota du terminal est évalué en premier ; une requête qu'il refuse
+    ne consomme pas le plafond de l'utilisateur.
+
+    Si le contrôle de quota ne peut pas être effectué,
+    `x-rate-limit.on_counter_unavailable` fixe le comportement :
+    `refuse` pour les opérations sensibles, qui répondent alors `503`
+    (`service-unavailable`) avec `Retry-After` ; `degrade` pour les autres,
+    admises sous des limites locales réduites de moitié, sans changement
+    du contrat de réponse.
 
     Chaque réponse porte `RateLimit-Limit`, `RateLimit-Remaining` et
     `RateLimit-Reset`, calculés sur le niveau le plus proche de
@@ -140,6 +149,7 @@ paths:
         window_seconds: 60
         per_device: 300
         per_user: 600
+        on_counter_unavailable: degrade
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - $ref: '#/components/parameters/DPoPProof'
@@ -249,6 +259,7 @@ paths:
         window_seconds: 60
         per_device: 120
         per_user: 240
+        on_counter_unavailable: degrade
       parameters:
         - $ref: '#/components/parameters/SinceMsgId'
         - $ref: '#/components/parameters/Limit'
@@ -306,6 +317,7 @@ paths:
         window_seconds: 60
         per_device: 120
         per_user: 240
+        on_counter_unavailable: degrade
       parameters:
         - $ref: '#/components/parameters/ConversationIdPath'
         - $ref: '#/components/parameters/DPoPProof'
@@ -371,6 +383,7 @@ paths:
         window_seconds: 60
         per_device: 60
         per_user: 120
+        on_counter_unavailable: degrade
       parameters:
         - $ref: '#/components/parameters/DPoPProof'
         - $ref: '#/components/parameters/Traceparent'
@@ -433,6 +446,7 @@ paths:
         window_seconds: 60
         per_device: 30
         per_user: 60
+        on_counter_unavailable: refuse
       parameters:
         - $ref: '#/components/parameters/DPoPProof'
         - $ref: '#/components/parameters/Traceparent'
@@ -498,6 +512,7 @@ paths:
         window_seconds: 60
         per_device: 120
         per_user: 240
+        on_counter_unavailable: degrade
       parameters:
         - $ref: '#/components/parameters/AttachmentIdPath'
         - $ref: '#/components/parameters/DPoPProof'
@@ -539,29 +554,40 @@ paths:
       description: |
         Un navigateur ne peut pas joindre d'en-tête `Authorization` ni de
         preuve DPoP à l'établissement d'un WebSocket. Cette opération,
-        protégée par DPoP, émet donc un jeton de connexion Centrifugo et des
-        jetons de souscription aux canaux `conversation:{conversation_id}`
-        demandés, d'une durée de vie de 300 s alignée sur celle du jeton
-        d'accès. Le canal `personal:#{user_id}` ne demande pas de jeton de
-        souscription : le séparateur `#` le restreint à son utilisateur.
+        protégée par DPoP, émet donc un jeton de connexion Centrifugo et,
+        sur demande, des jetons de souscription aux canaux
+        `conversation:{conversation_id}`. Le canal `personal:#{user_id}` ne
+        demande pas de jeton : le séparateur `#` le restreint à son
+        utilisateur.
 
-        Centrifugo ne vérifie un jeton qu'à l'établissement de la connexion
-        ou de la souscription. Sur une connexion établie :
-
-        - Renouvellement : Centrifugo exige un nouveau jeton avant
-          l'échéance (`expires_at`), faute de quoi il ferme la connexion ou
-          la souscription. Le terminal rappelle cette opération 60 s avant
-          l'échéance, en un seul appel couvrant le jeton de connexion et
-          toutes ses souscriptions, et transmet les jetons obtenus à
-          Centrifugo sans rompre la connexion.
-        - Révocation : le retrait d'un membre entraîne son désabonnement par
-          l'API serveur de Centrifugo ; la révocation d'un terminal ou d'un
-          compte entraîne la déconnexion de ses connexions, sans
-          reconnexion automatique. La révocation ne dépend pas de
-          l'expiration des jetons, qui la borne à 300 s si l'appel à l'API
-          serveur échoue, puisque le renouvellement est alors refusé.
+        - Jeton de connexion : durée de vie de 300 s, à usage unique. Le
+          terminal le transmet dans les données de la commande de connexion
+          Centrifugo ; Centrifugo le soumet à `sync-api` par son proxy de
+          connexion, qui vérifie la signature, l'échéance, le statut du
+          terminal et les versions de jetons du terminal et de
+          l'utilisateur, puis consomme l'identifiant `jti`. Un jeton déjà
+          utilisé, ou émis avant une révocation, est refusé.
+        - Souscriptions : les conversations de l'utilisateur sont souscrites
+          côté serveur à l'établissement de la connexion ; `conversation_ids`
+          reste vide dans le cas général. Un jeton de souscription n'est
+          demandé que pour le chemin de repli, lorsque la souscription côté
+          serveur d'une conversation rejointe a échoué ; il vaut 300 s, est
+          à usage unique et l'appartenance est revérifiée lors de son usage.
+        - Connexion établie : Centrifugo la revalide toutes les 300 s auprès
+          de `sync-api` (proxy de rafraîchissement), sans nouvel appel du
+          terminal à cette opération.
+        - Révocation : la révocation d'un terminal ou d'un compte ferme ses
+          connexions par l'API serveur de Centrifugo en 1 s au p99, sans
+          reconnexion automatique ; le retrait d'un membre le désabonne du
+          canal. La borne de 300 s reste garantie par la revalidation
+          périodique si l'API serveur échoue.
         - Liaison : les jetons portent l'utilisateur et le terminal du jeton
-          d'accès ; ils ne sont pas liés par DPoP.
+          d'accès ; ils ne sont pas liés par DPoP, mais ne sont émis que par
+          cette opération et ne servent qu'une fois.
+
+        Indisponibilité du contrôle de quota : refus `503`
+        (`service-unavailable`) ; le terminal passe en long-polling
+        `GET /v1/sync`.
 
         Référence : DEC-23, `docs/02-architectures-couplees.md`, §6.2.
       security:
@@ -570,13 +596,14 @@ paths:
         Un jeton de souscription n'est émis que pour les conversation_id dont
         l'utilisateur du jeton est membre ; les autres sont absents de
         subscriptions, sans distinction entre une conversation inexistante et
-        une conversation non autorisée. Un renouvellement n'échoue donc pas
-        en bloc après le retrait d'un membre. Aucun jeton n'est émis pour un
-        terminal révoqué (401).
+        une conversation non autorisée. L'appartenance est revérifiée par le
+        proxy de souscription lors de l'usage du jeton. Aucun jeton n'est
+        émis pour un terminal révoqué (401).
       x-rate-limit:
         window_seconds: 60
         per_device: 30
         per_user: 60
+        on_counter_unavailable: refuse
       parameters:
         - $ref: '#/components/parameters/DPoPProof'
         - $ref: '#/components/parameters/Traceparent'
@@ -1325,7 +1352,7 @@ components:
         - conversation_ids
       properties:
         conversation_ids:
-          description: Conversations pour lesquelles un jeton de souscription est demandé ; tableau vide pour un simple renouvellement du jeton de connexion.
+          description: Conversations pour lesquelles un jeton de souscription de repli est demandé ; tableau vide dans le cas général, les conversations étant souscrites côté serveur à l'établissement de la connexion.
           type: array
           minItems: 0
           maxItems: 100

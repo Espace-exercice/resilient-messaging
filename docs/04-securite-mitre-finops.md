@@ -2,10 +2,10 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Livré (prompt 4) |
+| Statut | Livré (prompt 4), révisé (prompt 5 : révocation des jetons temps réel, révocation d'un accès d'exploitation, cycle de vie des clés de signature, arbitrages budgétaires, coût complet d'exploitation) |
 | Référentiel | [CLAUDE.md](../CLAUDE.md) |
 | Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [02 — Architectures couplées](02-architectures-couplees.md), [03 — Données et flux](03-donnees-et-flux.md), [ADR-001](../adr/001-uuidv7-et-idempotence.md), [ADR-002](../adr/002-centrifugo-vs-custom-ws.md), [ADR-003](../adr/003-segregation-vpn-wireguard-bastion-suricata.md) |
-| Identifiants introduits | `DEC-25` à `DEC-28`, `A1`, `A2`, `P1`, `P2` (leviers d'arbitrage budgétaire), `S0`, `S1` (scénarios de coût) |
+| Identifiants introduits | `DEC-25` à `DEC-28`, `A1`, `A2`, `P1` (variantes `P1-A` à `P1-C`), `P2` (leviers d'arbitrage budgétaire), `O-IDX`, `O-KTS`, `O-HIST` (options de réduction du coût de conservation), `S0`, `S1` (retiré), `S2` (scénarios de coût) |
 
 Ce document consolide la défense en profondeur de la plateforme, en évalue la couverture face à six techniques MITRE ATT&CK Enterprise et chiffre le coût mensuel de l'infrastructure au regard de NFR-COST-01. Les composants, flux (`F-xx`, `FX-xx`) et décisions (`DEC-xx`) cités sont définis dans [02 — Architectures couplées](02-architectures-couplees.md) ; les hypothèses de dimensionnement (`H-xx`) dans [01 — Cadrage et NFR](01-cadrage-et-nfr.md).
 
@@ -147,10 +147,10 @@ Le délai de réaction mesure l'intervalle entre l'événement détecté et l'ap
 | Aspect | Contenu |
 | --- | --- |
 | Vecteur | Côté terminal : script injecté ou extension de navigateur malveillante qui lit un jeton d'accès, de rafraîchissement ou temps réel. Côté plateforme : jeton journalisé par erreur ; lecture du jeton de compte de service, du socket SPIRE ou des identifiants d'instance depuis un pod compromis. |
-| Prévention | Jetons d'accès et de rafraîchissement liés par DPoP à une clé WebCrypto non extractible : un jeton exfiltré est inutilisable depuis un autre terminal (NFR-SEC-03). Jetons conservés dans la mémoire du Web Worker, jamais dans `localStorage` ; politique CSP stricte et Trusted Types. Jeton d'accès de 300 s, rotation des jetons de rafraîchissement. Jetons temps réel de 300 s, révocables (DEC-23). Journaux sans jeton (NFR-PRIV-02). IMDSv2 obligatoire avec une limite de sauts de 1 ; identités de pod EKS à moindre privilège ; socket SPIRE monté dans les seuls pods qui en ont besoin. |
+| Prévention | Jetons d'accès et de rafraîchissement liés par DPoP à une clé WebCrypto non extractible : un jeton exfiltré est inutilisable depuis un autre terminal (NFR-SEC-03). Jetons conservés dans la mémoire du Web Worker, jamais dans `localStorage` ; politique CSP stricte et Trusted Types. Jeton d'accès de 300 s, rotation des jetons de rafraîchissement. Jetons temps réel de 300 s, à usage unique, versionnés et vérifiés par `sync-api` à chaque établissement (DEC-23). Journaux sans jeton (NFR-PRIV-02). IMDSv2 obligatoire avec une limite de sauts de 1 ; identités de pod EKS à moindre privilège ; socket SPIRE monté dans les seuls pods qui en ont besoin. |
 | Détection | Réutilisation d'un jeton de rafraîchissement déjà consommé (événement Keycloak) ; taux d'échec de preuve DPoP par utilisateur (empreinte `cnf.jkt` non concordante) ; règle Falco sur la lecture du jeton de compte de service ou du socket SPIRE par un processus autre que celui du service. |
 | Réaction automatique | La réutilisation d'un jeton de rafraîchissement est refusée et `device-registry` clôt la session Keycloak du terminal à réception de l'événement ; les connexions Centrifugo du terminal sont fermées par l'API serveur en 1 s environ, et en 300 s au plus si cet appel échoue. Dans le cluster, quarantaine du pod en 1,5 s. |
-| Risque résiduel | Un script exécuté dans le contexte de l'application sur un terminal compromis peut utiliser la clé DPoP sans l'extraire, tant que la session dure. Ce cas relève du risque résiduel du §3.2 de [02](02-architectures-couplees.md) ; la révocation du terminal y met fin. Un jeton temps réel volé ouvre au plus 300 s de réception de contenus chiffrés, illisibles sans l'état MLS du terminal. |
+| Risque résiduel | Un script exécuté dans le contexte de l'application sur un terminal compromis peut utiliser la clé DPoP sans l'extraire, tant que la session dure. Ce cas relève du risque résiduel du §3.2 de [02](02-architectures-couplees.md) ; la révocation du terminal y met fin. Un jeton temps réel volé et non encore utilisé ouvre au plus une connexion ; il est refusé dès la révocation du terminal, et la connexion ne reçoit que des contenus chiffrés, illisibles sans l'état MLS du terminal. |
 
 ### 3.4 T1021 — Remote Services
 
@@ -209,9 +209,11 @@ flowchart LR
     subgraph OPS["Plan Privé : sessions d'exploitation"]
         SUR["Suricata<br/>signature haute confiance,<br/>rejet immédiat du paquet"]
         RSP["Répondeur du Bastion"]
+        BLK["Blocage local de l'adresse de tunnel,<br/>fermeture des sessions SSH"]
         POR["Portail d'enrôlement"]
         WG["Passerelles WireGuard<br/>retrait du pair"]
-        SUR -->|"500 ms"| RSP -->|"F-37, 500 ms"| POR -->|"F-36, 1 s"| WG
+        SUR -->|"500 ms"| RSP -->|"200 ms"| BLK
+        RSP -->|"F-37, 500 ms"| POR -->|"F-36, 1 s"| WG
     end
 ```
 
@@ -219,11 +221,11 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | Quarantaine de pod | Règle Falco de sévérité critique | Isolement réseau total du pod, conservé pour analyse | 1,5 s (§7.2 de [02](02-architectures-couplees.md)) | < 2 s (NFR-SEC-07) |
 | Rejet en coupure | Signature Suricata de haute confiance | Rejet du paquet et réinitialisation de la connexion | Traitement en ligne, de l'ordre de la milliseconde | Aucun paquet transmis après la signature |
-| Révocation d'un pair WireGuard | Alerte Suricata de haute confiance sur le flux d'un pair | Retrait de la clé du pair sur les deux passerelles | 0,5 s (lecture de l'alerte) + 0,5 s (appel au portail) + 1 s (diffusion aux passerelles) = 2 s | ≤ 5 s |
-| Révocation de session | Réutilisation d'un jeton de rafraîchissement, révocation d'un terminal | Session Keycloak close, connexions Centrifugo fermées | 1 s environ par l'API serveur ; 300 s au plus à défaut (DEC-23) | Effet sans attendre l'expiration des jetons |
+| Révocation d'un accès d'exploitation | Alerte Suricata de haute confiance sur le flux d'un pair, ou révocation décidée dans le portail | Blocage local de l'adresse de tunnel du pair sur le Bastion et fermeture de ses sessions SSH ; puis retrait de la clé du pair sur les deux passerelles | Tunnel inutilisable après 0,5 s (lecture de l'alerte) + 0,2 s (blocage local) = 0,7 s ; pair retiré des passerelles après 0,5 s + 0,5 s (appel au portail) + 1 s (diffusion) = 2 s | ≤ 5 s entre l'événement et l'impossibilité effective d'utiliser le tunnel (NFR-SEC-16) |
+| Révocation de session | Réutilisation d'un jeton de rafraîchissement, révocation d'un terminal | Session Keycloak close, connexions Centrifugo fermées, anciens jetons temps réel refusés à l'établissement | Écriture de la révocation, puis 1 s au p99 par l'API serveur ; 300 s au plus à défaut (DEC-23) | NFR-SEC-15 |
 | Refus synchrone | WAF, validation du schéma, OPA, limitation de débit, Cilium | Requête ou connexion refusée | Nul | — |
 
-La révocation d'un pair WireGuard repose sur deux flux ajoutés à la matrice du §9.1 de [02](02-architectures-couplees.md) : F-36, flux ouvert par chaque passerelle vers le portail pour recevoir les clés accordées et révoquées, et F-37, appel du répondeur du Bastion au portail, limité à la révocation. Aucun flux n'est initié vers la passerelle ou le Bastion, conformément à FX-06. Le répondeur ne révoque que le pair à l'origine du flux signalé ; une révocation erronée coûte à l'opérateur un nouvel enrôlement. Toutes les réactions automatiques sont journalisées dans le journal d'audit et notifiées à l'astreinte.
+Le délai de révocation d'un accès d'exploitation est mesuré entre l'horodatage de l'événement (alerte Suricata ou décision enregistrée par le portail) et l'impossibilité effective d'utiliser le tunnel, constatée par l'échec sans reprise de paquets de sonde émis toutes les 100 ms dans le tunnel (NFR-SEC-16). Le blocage local sur le Bastion suffit à rendre le tunnel inutilisable, puisqu'il ne donne accès qu'au Bastion ; il ne dépend ni du portail ni des passerelles. Le retrait du pair sur les passerelles le complète. Si une passerelle perd son flux vers le portail, elle refuse tout nouvel enrôlement jusqu'à son rétablissement. Ce retrait repose sur deux flux de la matrice du §9.1 de [02](02-architectures-couplees.md) : F-36, flux ouvert par chaque passerelle vers le portail pour recevoir les clés accordées et révoquées, et F-37, appel du répondeur du Bastion au portail, limité à la révocation. Aucun flux n'est initié vers la passerelle ou le Bastion, conformément à FX-06. Le répondeur ne révoque que le pair à l'origine du flux signalé ; une révocation erronée coûte à l'opérateur un nouvel enrôlement. Toutes les réactions automatiques sont journalisées dans le journal d'audit et notifiées à l'astreinte.
 
 ## 4. Arbitrages de sécurité
 
@@ -271,22 +273,31 @@ Risque résiduel accepté : une pénurie simultanée de toutes les familles Grav
 
 Les §5.1 et §5.6 de [02](02-architectures-couplees.md) plaçaient initialement les clés de signature des jetons Keycloak dans KMS. Ce choix ne tient pas la charge :
 
-- débit : au pic, 500 rafraîchissements de jetons d'accès par seconde (H-16) et 500 appels à `POST /v1/realtime/tokens`, chacun signant un jeton de connexion et un jeton par souscription demandée, soit au moins 1 000 signatures par seconde, au-delà du quota de 300 signatures asymétriques ECC par seconde de KMS ;
+- débit : au pic, 500 rafraîchissements de jetons d'accès par seconde (H-16) et 500 appels à `POST /v1/realtime/tokens`, chacun signant au moins un jeton de connexion, soit au moins 1 000 signatures par seconde, au-delà du quota de 300 signatures asymétriques ECC par seconde de KMS ;
 - latence : un appel KMS par signature ajoute plusieurs millisecondes au chemin de rafraîchissement ;
 - coût : à 0,15 $ par 10 000 signatures ECC, 500 signatures par seconde sur un mois de 2 626 560 s coûteraient 19 700 $, et encore 3 300 $ en tenant compte du rapport pic/moyenne de 6 (H-07).
 
 ### DEC-27 — Clés de signature des jetons hors KMS, protégées par une clé KMS
 
-Décision : les clés ECDSA P-256 qui signent les jetons Keycloak et les jetons Centrifugo sont générées par une tâche dédiée, stockées dans Secrets Manager sous une clé KMS propre à cet usage, et chargées en mémoire au démarrage de Keycloak et de `sync-api`, seuls autorisés à les lire par leur identité de pod. Elles sont renouvelées chaque trimestre ; pendant le recouvrement, les deux clés publiques sont publiées (JWKS de Keycloak, configuration de Centrifugo). Les clés sont répliquées à Francfort avec les autres secrets (§11.5 de [02](02-architectures-couplees.md)). KMS reste utilisé là où le débit le permet : autorité SPIRE, DNSSEC, chiffrement par enveloppe.
+Décision : les clés ECDSA P-256 qui signent les jetons d'accès Keycloak et les jetons temps réel sont générées par une tâche de rotation dédiée et stockées dans Secrets Manager sous une clé KMS propre à cet usage. Elles sont montées en mémoire (système de fichiers `tmpfs`) par le pilote CSI Secrets Store dans les seuls pods de Keycloak, qui les charge par son fournisseur de clés à magasin de clés, et de `sync-api`, qui signe et vérifie les jetons temps réel ; aucune autre identité de pod ne peut les lire. Centrifugo ne détient aucune clé (DEC-23). KMS reste utilisé là où le débit le permet : autorité SPIRE, DNSSEC, chiffrement par enveloppe.
+
+| Sujet | Règle |
+| --- | --- |
+| Identifiant `kid` | Empreinte JWK de la clé publique (RFC 7638), encodée en base64url, portée par l'en-tête de chaque jeton. Les vérificateurs (OPA pour les jetons d'accès, `sync-api` pour les jetons temps réel) choisissent la clé par son `kid`, jamais par essais successifs ; un jeton sans `kid` ou portant un `kid` inconnu est refusé. |
+| Rotation planifiée | Trimestrielle, en trois étapes. Publication : la nouvelle clé publique entre dans le JWKS du royaume `public` et dans le jeu de clés de `sync-api`, sans servir à signer. Activation, 24 h plus tard : délai supérieur à la durée de cache du JWKS chez les vérificateurs, fixée à 10 min. Retrait de l'ancienne clé, 24 h après l'activation : délai supérieur à la durée de vie des jetons qu'elle a signés (300 s) augmentée de la durée de cache. |
+| Coexistence | Une seule clé signe à un instant donné ; au plus deux clés vérifient. Keycloak tient la nouvelle clé à l'état actif et l'ancienne à l'état passif, utilisée en vérification seulement. |
+| Jetons de rafraîchissement | Signés par Keycloak avec une clé symétrique distincte, que lui seul vérifie ; même cadence de rotation, l'ancienne clé restant en vérification pendant la durée maximale d'une session du royaume. |
+| Révocation sur compromission | Activation immédiate d'une nouvelle clé, retrait de la clé compromise du JWKS et du jeu de `sync-api`, purge des caches des vérificateurs par notification. Les jetons d'accès signés par la clé compromise deviennent invalides ; les terminaux en obtiennent de nouveaux par leur jeton de rafraîchissement, signé par une autre clé. Pour les jetons temps réel, incrément de la version globale de DEC-23 : les jetons en circulation sont refusés et les connexions établies fermées à leur prochaine revalidation, en 300 s au plus. Objectif : 15 min au plus entre la décision et le retrait effectif ; exercice semestriel. |
+| Synchronisation entre régions | Secrets Manager réplique les secrets à Francfort, chiffrés par une clé KMS régionale. La rotation n'est exécutée que depuis la région active et n'active une clé qu'après réplication confirmée. Un contrôle quotidien compare les `kid` publiés dans les deux régions ; tout écart alerte et bloque la rotation suivante. Après une bascule, la tâche de rotation s'exécute depuis Francfort (§11.5 de [02](02-architectures-couplees.md)). |
 
 | Axe | Justification |
 | --- | --- |
-| Latence | Signature locale, de l'ordre de la dizaine de microsecondes, sans appel réseau. |
-| Sécurité | La clé privée réside dans la mémoire de deux charges de travail, au lieu d'un HSM. Compensations : accès limité par identité de pod et par politique de clé KMS, lecture journalisée par CloudTrail, conteneurs sans shell et en lecture seule surveillés par Falco, durée de vie des jetons de 300 s. En cas de compromission, renouvellement d'urgence et retrait de l'ancienne clé publique : tous les jetons en cours sont invalidés et les terminaux se réauthentifient. |
+| Latence | Signature et vérification locales, de l'ordre de la dizaine de microsecondes, sans appel réseau ; sélection directe de la clé par `kid`. |
+| Sécurité | La clé privée réside dans la mémoire de deux charges de travail, au lieu d'un HSM. Compensations : accès limité par identité de pod et par politique de clé KMS, lecture journalisée par CloudTrail, clé jamais écrite sur disque ni dans une base, conteneurs sans shell et en lecture seule surveillés par Falco, jetons de 300 s. La séparation des clés d'accès et de rafraîchissement permet de révoquer une clé compromise sans forcer la réauthentification des utilisateurs. |
 | FinOps | Quelques secrets et une clé KMS, soit moins de 5 $ par mois, contre plusieurs milliers de dollars de signatures KMS. |
-| Complexité d'implémentation | Tâche de génération et de renouvellement à écrire ; le recouvrement des clés est pris en charge nativement par Keycloak et par Centrifugo. |
+| Complexité d'implémentation | Tâche de rotation à écrire (génération, publication, activation, retrait, contrôle entre régions) ; les états actif et passif des clés sont pris en charge nativement par Keycloak ; procédure de révocation d'urgence à exercer. |
 
-Alternatives écartées : signature dans KMS (quota, latence, coût ci-dessus) ; CloudHSM (deux HSM au moins pour la haute disponibilité, de l'ordre de 3 000 $ par mois, et une exploitation dédiée).
+Alternatives écartées : signature dans KMS (quota, latence, coût ci-dessus) ; CloudHSM (deux HSM au moins pour la haute disponibilité, de l'ordre de 3 000 $ par mois, et une exploitation dédiée) ; clés générées et conservées dans la base de Keycloak (clé privée présente dans les sauvegardes de `pg-core`).
 
 ## 5. Modèle FinOps
 
@@ -296,7 +307,7 @@ Alternatives écartées : signature dans KMS (quota, latence, coût ci-dessus) ;
 - Prix publics AWS hors taxes, en dollars, convertis au taux de référence de la BCE du 10 décembre 2026 : 1 € = 1,0855 $.
 - Chaque ligne est arrondie à l'unité ; les sous-totaux et totaux sont la somme des lignes arrondies.
 - Périmètre : production en région primaire (Paris, eu-west-3) et pilot light en région de reprise (Francfort, eu-central-1).
-- Exclusions : environnements hors production, licences et main-d'œuvre, plan de support AWS. Ce dernier n'est pas une dépense d'infrastructure au sens de NFR-COST-01, mais il pèse : au palier Business, environ 1 400 $ par mois pour la dépense du scénario S1 (10 % des 10 000 premiers dollars, 7 % au-delà). Son imputation relève de l'arbitrage PO-08.
+- Exclusions : environnements hors production, licences et main-d'œuvre. Le plan de support AWS ne relève pas de NFR-COST-01 : il est chiffré séparément, avec le coût complet d'exploitation (§5.10, NFR-COST-02).
 
 ### 5.2 Prix unitaires datés
 
@@ -347,7 +358,7 @@ Sortie Internet de l'API (731,5 Go par jour) :
 | Remises temps réel `NewMessage` | 72 M messages (H-07) × 4 terminaux (H-13) × 1,2 Ko (1 Ko de H-08 et l'enveloppe) | 345,6 |
 | Pages de `GET /v1/sync` | 2 500 req/s × 14 400 s = 36 M pages × 5 Ko | 180,0 |
 | Réponses des routes d'écriture | (5 000 + 10 000 + 2 500) req/s × 14 400 s = 252 M, majorés à 259 M pour les routes de pièces jointes et les erreurs, × 0,5 Ko | 129,5 |
-| Jetons temps réel | 500 req/s × 14 400 s = 7,2 M × 4 Ko (jeton de connexion et jetons de souscription) | 28,8 |
+| Jetons temps réel | 500 req/s × 14 400 s = 7,2 M × 4 Ko, majorant (jeton de connexion ; jetons de souscription sur le seul chemin de repli, DEC-23) | 28,8 |
 | Rafraîchissements Keycloak | 500 req/s × 14 400 s = 7,2 M × 3 Ko | 21,6 |
 | Trames `StatusUpdate` | 130 M trames de 0,2 Ko, soit 1,8 par message envoyé | 26,0 |
 | Total | | 731,5 |
@@ -362,7 +373,7 @@ Autres volumes :
 | Pièces jointes stockées à Paris | 360 Go/jour × 30 jours (rétention des messages, H-09) | 10 800 Go |
 | Requêtes S3 | 720 000 PUT/jour (H-17) × 30,4 j = 21,9 M ; GET = 2 × PUT = 43,8 M | — |
 | Volumes Kafka par broker | 504 Go pour `msg` (H-12 / 3) + 22 500 enregistrements/s × 14 400 s × 0,2 Ko × 7 jours = 454 Go pour `read_pointers`, soit 958 Go | 1 000 Go |
-| Volumes `pg-messages` par membre | 3,24 To utiles (H-10), occupation de 65 % | 5 000 Go |
+| Volumes `pg-messages` par membre | 3 373 Go occupés en régime établi (31 partitions de 108 Go selon H-10, et 25 Go de tables de pointeurs, §5.6), occupation de 67,5 % | 5 000 Go |
 | Sauvegardes pgBackRest | Deux sauvegardes complètes de `pg-messages` (2 × 3,24 To), archives WAL et `pg-core` | 7 500 Go |
 | Ressources statiques CloudFront | 500 000 DAU (H-02) × 30,4 j × 0,24 Mo ≈ 3 584 Go, dont 1 024 Go gratuits | 2 560 Go facturés |
 
@@ -382,7 +393,7 @@ Transfert inter-régions (590 Go par jour) : pièces jointes (360 Go, H-17), Mir
 
 ### 5.4 Ventilation mensuelle du socle S0
 
-Le socle S0 applique les décisions actées et la politique d'engagement de DEC-28 (§5.9).
+Le socle S0 applique les décisions actées et la politique d'engagement de DEC-28 (§5.12).
 
 | Poste | Élément | Calcul | $ / mois | € / mois |
 | --- | --- | --- | ---: | ---: |
@@ -461,47 +472,148 @@ Volumes de la région de reprise : 3 brokers × 200 Go (rétention de 24 h, DEC-
 | Reprise régionale | 3 768 | 3 470 | 22,0 % |
 | Total S0 | 17 089 | 15 739 | 100 % |
 
-S0 = 15 739 € > 15 000 €, soit un dépassement de 739 € (4,9 %) et 0,0157 € par MAU et par mois. Le socle ne démontre donc pas NFR-COST-01. Deux postes concentrent 56,6 % de la dépense et ne relèvent pas du calcul : S3 et egress (5 438 €, dont 3 502 € de sortie Internet proportionnelle à l'usage) et la reprise régionale (3 470 €), conséquence directe du RPO régional ≤ 1 s et du RTO ≤ 30 min (DEC-02). Les leviers d'optimisation du calcul sont déjà appliqués dans S0 (§5.7) : la tenue du budget passe par un arbitrage sur les paramètres de dimensionnement, soumis à décision par PO-08.
+S0 = 15 739 € > 15 000 €, soit un dépassement de 739 € (4,9 %) et 0,0157 € par MAU et par mois. Le socle ne démontre donc pas NFR-COST-01. Deux postes concentrent 56,6 % de la dépense et ne relèvent pas du calcul : S3 et egress (5 438 €, dont 3 502 € de sortie Internet proportionnelle à l'usage) et la reprise régionale (3 470 €), conséquence directe du RPO régional ≤ 1 s et du RTO ≤ 30 min (DEC-02). Les leviers d'optimisation du calcul sont déjà appliqués dans S0 (§5.11) : la tenue du budget passe par des arbitrages de provisionnement et par la réduction du coût de conservation des données, soumis à décision par PO-08.
 
-### 5.6 Scénario S1 recommandé
+### 5.6 Arbitrages des leviers
 
-| Levier | Nature | Contenu | Effet en $ / mois | Effet en € / mois |
-| --- | --- | --- | ---: | ---: |
-| A1 | Provisionnement | Volumes `pg-messages` de 4 300 Go au lieu de 5 000 Go : 75 % d'occupation pour 3,24 To utiles (H-10), extension à chaud au-delà de 80 % | −328 | −302 |
-| A2 | Provisionnement | Pilot light réduit en permanence (Kafka m7g.large, standby `pg-messages` r7g.xlarge, standby `pg-core` r7g.large), redimensionné verticalement à la bascule | −408 | −375 |
-| P1 | Paramètre de service | Rétention serveur ramenée de 30 à 21 jours (révision de H-09 et de PO-01), qui réduit les volumes PostgreSQL, les sauvegardes et le stockage des pièces jointes à Paris et à Francfort | −791 | −730 |
-| P2 | Paramètre de service, non retenu | Rétention des pièces jointes ramenée à 7 jours, indépendamment de celle des messages | −245 | −225 |
+| Levier | Arbitrage (prompt 5) | Effet retenu |
+| --- | --- | --- |
+| A1 | Accepté sous validation des performances, avec un seuil nominal d'occupation de 75 % et une alerte anticipée à 70 % | Volumes `pg-messages` de 4 850 Go au lieu de 5 000 Go : −70 $, soit −64 € |
+| A2 | Accepté sous condition suspensive : démonstration du RTO et du RPO régionaux par l'exercice décrit au §11.7 de [02](02-architectures-couplees.md) ; en cas d'échec, retour au dimensionnement de S0 | −408 $, soit −375 €, une fois la condition levée |
+| P1 | Refusé provisoirement : la rétention serveur reste de 30 jours (H-09) tant que le responsable produit ne l'a pas explicitement validée | Aucun ; chiffrages comparatifs ci-dessous |
+| P2 | Sans objet : la rétention des pièces jointes devient une politique propre de 30 jours (H-25) | Aucun |
 
-| Scénario | Leviers | $ / mois | € / mois | € / MAU / mois | Écart au budget |
+Le scénario S1 du prompt 4 (A1 à 4 300 Go, A2 et P1, 14 332 €) est retiré.
+
+#### A1 — Occupation des volumes de `pg-messages`
+
+| Grandeur | Calcul | Valeur |
+| --- | --- | ---: |
+| Occupation en régime établi | 31 partitions (30 jours de H-09 et un jour de marge avant détachement, §3.1 de [03](03-donnees-et-flux.md)) × 108 Go (72 Go × 1,5, H-10) + 25 Go de tables de pointeurs (125 M lignes, index et marge de mise à jour compris) | 3 373 Go |
+| Volume du prompt 4 | 3 373 / 4 300 | 78,4 %, au-delà du seuil nominal |
+| Volume retenu | 3 373 / 0,70 = 4 819 Go, arrondi au multiple de 50 Go supérieur | 4 850 Go, soit 69,5 % |
+
+Le volume de 4 300 Go proposé au prompt 4 omettait la partition de marge et les tables de pointeurs : il dépassait le seuil nominal de 75 % dès le régime établi. Le volume retenu place le régime établi sous l'alerte anticipée, de sorte que chaque seuil garde un sens : 70 % signale une dérive de croissance, 75 % déclenche l'extension à chaud du volume, 80 % est critique. Le gain d'A1 se réduit en conséquence à 64 € par mois.
+
+Critères de validation, mesurés lors des tests de charge de la phase 2 sur des volumes remplis à 75 % :
+
+| Critère | Seuil | Méthode |
+| --- | --- | --- |
+| Latence | NFR-PERF-03 et NFR-PERF-05 tenues au p95 et au p99 | Test de charge à 5 000 msg/s avec synchronisations concurrentes |
+| Écriture | Durée des lots de `messaging-writer` et lag Kafka identiques à ceux mesurés à 50 % d'occupation | Comparaison des deux paliers |
+| Autovacuum et bloat | Partitions de messages en insertion seule, sans bloat attendu ; tables de pointeurs : bloat < 20 %, aucun retard d'autovacuum supérieur à 1 h | Métriques `pg_stat_user_tables` et estimation du bloat, alertes |
+| Croissance | Extension à chaud du volume validée sous charge, sans interruption ; marge de 16 Tio par volume gp3, très au-delà du besoin | Exercice d'extension en préproduction |
+| Rééquilibrage | Sans objet pour une base à primaire unique ; au-delà d'un volume, répartition des partitions sur plusieurs tablespaces | Revue de capacité trimestrielle |
+| Alertes | 70 % (anticipée), 75 % (extension), 80 % (critique) ; projection de l'occupation à 30 jours | Test de déclenchement des alertes |
+
+#### A2 — Pilot light réduit
+
+A2 réduit en permanence les instances de Francfort (Kafka m7g.large, standby `pg-messages` r7g.xlarge, standby `pg-core` r7g.large) et les redimensionne à la bascule. Le levier n'est appliqué qu'après un exercice qui démontre, sur la région de reprise ainsi dimensionnée, la montée en capacité EKS, la disponibilité de PostgreSQL et de Kafka, la restauration des dépendances, le réacheminement du trafic et l'absorption de la charge nominale, avec un RTO ≤ 30 min et un RPO ≤ 1 s mesurés (§11.7 de [02](02-architectures-couplees.md)). L'échec d'un seul critère ramène au dimensionnement de S0 : les objectifs de résilience priment sur le budget (§3.5 de [CLAUDE.md](../CLAUDE.md)).
+
+#### P1 — Chiffrages comparatifs de la rétention serveur
+
+Hypothèses communes : A1 révisé appliqué (volume dimensionné pour une occupation de 70 % en régime établi), pièces jointes conservées 30 jours selon leur politique propre (H-25), journal d'audit conservé 365 jours (PO-04), politique de sauvegarde inchangée (deux sauvegardes complètes et les archives WAL), dont le volume suit la taille de la base. Volumes de sauvegarde : 2 × jours × 108 Go + 1 020 Go d'archives WAL et de `pg-core`.
+
+| Variante | Rétention | Volume `pg-messages` par membre | Sauvegardes | $ / mois | € / mois | Écart au budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| P1-A | 21 jours | 3 450 Go | 5 556 Go | 16 338 | 15 046 | +46 € (+0,3 %) |
+| P1-B | 30 jours | 4 850 Go | 7 500 Go | 17 019 | 15 675 | +675 € (+4,5 %) |
+| P1-C | 45 jours | 7 150 Go | 10 740 Go | 18 140 | 16 707 | +1 707 € (+11,4 %) |
+
+Une semaine de rétention coûte environ 490 € par mois (écart entre P1-A et P1-B, ramené à 7 jours). P1-A ne suffit pas seul à tenir le budget. Si le responsable produit valide ultérieurement une réduction, sa mise en œuvre exige au préalable : la compatibilité avec les obligations légales et contractuelles de conservation ; une information claire des utilisateurs sur le délai au-delà duquel un terminal hors ligne ne récupère plus ses messages ; le maintien des politiques propres des pièces jointes (H-25), des sauvegardes et du journal d'audit.
+
+### 5.7 Réduire le coût de conservation plutôt que la durée
+
+La consultation des conversations se fait depuis IndexedDB (offline-first, NFR-PERF-07), et un nouveau terminal ne reçoit que les messages postérieurs à son ajout au groupe MLS (§3.4 de [03](03-donnees-et-flux.md)). Le serveur ne sert donc l'historique qu'au rattrapage d'un terminal resté hors ligne. C'est ce qui rend possible une hiérarchie de stockage : stockage actif dans PostgreSQL pour les jours récents, stockage historique moins coûteux pour les jours anciens, stockage des pièces jointes avec sa propre politique.
+
+Effets mesurés par rapport à P1-B (15 675 €), chacun isolément :
+
+| Option | Contenu | Effet en $ / mois | Effet en € / mois | Effet sur la latence | Conditions |
+| --- | --- | ---: | ---: | --- | --- |
+| O-IDX | Index de déduplication (`sender_device_id`, `client_msg_id`) limité aux partitions du jour et de la veille, seules interrogées par DEC-18 ; facteur d'index estimé ramené de 1,5 à 1,33 | −267 | −247 | Aucun : la synchronisation utilise l'index (`conversation_id`, `msg_id`) | Index défini par partition et non sur la table parente ; facteur réel mesuré en phase 2 |
+| O-KTS | Stockage hiérarchisé de Kafka (KIP-405) : 24 h sur les volumes des brokers, les 6 jours suivants sur S3 ; rétention totale de 7 jours inchangée (H-11) | −203 | −188 | Aucun pour les consommateurs à jour ; un rejeu au-delà de 24 h lit S3, avec un débit inférieur | Version de Kafka où le stockage hiérarchisé est en disponibilité générale ; greffon de stockage distant libre ; topics en suppression, sans compactage ; test de reconstruction de PostgreSQL depuis S3 |
+| O-HIST | Stockage historique : PostgreSQL conserve 7 jours ; les jours 8 à 30 sont exportés sur S3 en objets journaliers, groupés par hachage de `conversation_id` avec un index interne, soit 1 725 Go (75 Go par jour × 23 jours) répliqués à Francfort | −1 595 | −1 470 | Rattrapage au-delà de 7 jours servi par lectures partielles d'objets S3 : p99 visé < 500 ms par page, au lieu de 100 ms (NFR-PERF-05) | Exemption de NFR-PERF-05 pour les curseurs de plus de 7 jours, à décider ; seuls des messages stables sont exportés, ce qui ne touche pas au filigrane ; une partition n'est détachée qu'après réplication confirmée de son export à Francfort ; autorisation par objet inchangée (§3.4 de [03](03-donnees-et-flux.md)) ; suppression à 30 jours par règle de cycle de vie |
+| Compression | Le chiffré MLS est pseudo-aléatoire, donc incompressible ; le gain se limite au WAL (`wal_compression`, déjà retenu au §5.3) et aux métadonnées | 0 | 0 | — | — |
+| Pièces jointes en Standard-IA à J+7 | Économie de stockage de 55 $ contre environ 219 $ de transitions (21,9 M objets par mois, au tarif des requêtes Standard-IA, de l'ordre de 0,01 $ par 1 000, relevé à Francfort) ; Intelligent-Tiering n'agit qu'après 30 jours sans accès, soit au-delà de H-25 | +164 | +151 | — | Non retenu |
+
+O-HIST est le seul levier dont l'ordre de grandeur remplace une réduction de la rétention : il économise trois fois ce que rapporterait P1-A, sans toucher au service rendu, au prix d'une latence de rattrapage plus élevée pour les terminaux hors ligne depuis plus de 7 jours. C'est un changement d'architecture : il modifierait DEC-17 et DEC-22 et ajouterait un composant d'export. Il n'est pas intégré à [02](02-architectures-couplees.md) et [03](03-donnees-et-flux.md) tant que PO-08 n'est pas tranché.
+
+### 5.8 Scénario S2 recommandé
+
+| Scénario | Contenu | $ / mois | € / mois | € / MAU / mois | Écart au budget |
 | --- | --- | ---: | ---: | ---: | ---: |
-| S0 | Aucun | 17 089 | 15 739 | 0,0157 | +739 € (+4,9 %) |
-| S0 + A1 + A2 | Provisionnement seul | 16 353 | 15 062 | 0,0151 | +62 € (+0,4 %) |
-| S1 | A1 + A2 + P1 | 15 562 | 14 332 | 0,0143 | −668 € (−4,5 %) |
-| S1 + P2 | A1 + A2 + P1 + P2 | 15 317 | 14 107 | 0,0141 | −893 € (−6,0 %) |
+| S0 | Socle | 17 089 | 15 739 | 0,0157 | +739 € (+4,9 %) |
+| P1-B | S0 + A1 révisé | 17 019 | 15 675 | 0,0157 | +675 € (+4,5 %) |
+| P1-B + A2 | Après levée de la condition d'A2 | 16 611 | 15 300 | 0,0153 | +300 € (+2,0 %) |
+| S2a | P1-B + A2 + O-IDX + O-KTS | 16 141 | 14 865 | 0,0149 | −135 € (−0,9 %) |
+| S2 | S2a + O-HIST | 14 740 | 13 576 | 0,0136 | −1 424 € (−9,5 %) |
+| S2 sans A2 | Si l'exercice d'A2 échoue | 15 148 | 13 951 | 0,0140 | −1 049 € (−7,0 %) |
 
-Ventilation de S1 :
+Les effets ne s'additionnent pas : O-IDX agit sur un volume PostgreSQL réduit par O-HIST. Chaque ligne est calculée par le modèle complet.
+
+Ventilation de S2 :
 
 | Poste | $ / mois | € / mois | Variation par rapport à S0 |
 | --- | ---: | ---: | ---: |
 | Calcul | 2 835 | 2 611 | 0 |
-| Kafka | 558 | 514 | 0 |
-| PostgreSQL | 2 263 | 2 084 | −538 € |
+| Kafka | 355 | 326 | −188 € |
+| PostgreSQL | 1 707 | 1 573 | −1 049 € |
 | Redis | 507 | 467 | 0 |
 | Observabilité | 338 | 310 | 0 |
-| S3 et egress | 5 825 | 5 366 | −72 € |
+| S3 et egress | 5 949 | 5 481 | +43 € |
 | Sécurité et gouvernance | 334 | 307 | 0 |
-| Reprise régionale | 2 902 | 2 673 | −797 € |
-| Total S1 | 15 562 | 14 332 | −1 407 € |
+| Reprise régionale | 2 715 | 2 501 | −969 € |
+| Total S2 | 14 740 | 13 576 | −2 163 € |
 
-Démonstration : S1 = 2 611 + 514 + 2 084 + 467 + 310 + 5 366 + 307 + 2 673 = 14 332 € < 15 000 €, soit 0,0143 € par MAU et par mois < 0,015 €. La marge est de 668 €.
+Lignes modifiées par rapport au §5.4 :
 
-Conditions et limites de S1 :
+| Poste | Élément | Calcul | $ / mois | € / mois |
+| --- | --- | --- | ---: | ---: |
+| Kafka | Volumes gp3 | (3 × 200 Go + 3 × 20 Go) × 0,0928 $ | 61 | 56 |
+| Kafka | Segments hiérarchisés sur S3 | 822 Go ((72 + 65) Go × 6 jours) × 0,024 $ | 20 | 18 |
+| PostgreSQL | Volumes `pg-messages` | 3 × (1 150 Go, 9 000 IOPS et 375 Mio/s au-delà de la base) + 3 × (WAL 200 Go, 3 000 IOPS et 125 Mio/s) | 654 | 603 |
+| PostgreSQL | Sauvegardes pgBackRest | 2 364 Go (2 × 7 × 96 Go + 1 020 Go) × 0,0131 $ | 31 | 29 |
+| S3 et egress | Stockage historique des messages | 1 725 Go × 0,024 $ + requêtes | 46 | 43 |
+| Reprise régionale | Brokers Kafka (A2) | 3 × m7g.large × 730 h × 0,0508 $ (SP 3 ans) | 111 | 102 |
+| Reprise régionale | Standby `pg-messages` (A2) | 2 × r7g.xlarge × 730 h × 0,1348 $ (SP 3 ans) | 197 | 181 |
+| Reprise régionale | Standby `pg-core` (A2) | 2 × r7g.large × 730 h × 0,0674 $ (SP 3 ans) | 98 | 91 |
+| Reprise régionale | Volumes gp3 | 4 980 Go × 0,0952 $ | 474 | 437 |
+| Reprise régionale | Stockage historique, réplica | 1 725 Go × 0,0245 $ + 75 Go/jour × 30,4 j × 0,02 $ | 88 | 81 |
 
-- A1 et A2 ne changent aucune exigence. A2 allonge la phase de montée en charge de la reprise régionale : le réplica non promu de chaque cluster est redimensionné (arrêt et redémarrage de l'instance, quelques minutes), puis une permutation planifiée Patroni le place en primaire, avant que l'autre membre soit redimensionné à son tour. Cette séquence doit tenir dans la phase de 10 min du §11.1 de [02](02-architectures-couplees.md) ; elle est validée par l'exercice annuel de reprise, et A2 est abandonné si elle ne tient pas.
-- P1 modifie une hypothèse de service : un terminal hors ligne plus de 21 jours ne récupère plus, par le serveur, les messages expirés. Elle relève d'une décision du produit, pas de l'architecture.
-- La marge de 4,5 % est inférieure à la sensibilité au taux de change et au trafic (§5.8). S1 tient le budget au taux du 10 décembre 2026 et au trafic de référence ; il ne le garantit pas au-delà.
+Le volume `pg-messages` de S2 suit la règle d'A1 : 8 partitions × 96 Go (72 Go × 1,33) + 25 Go = 793 Go, soit 69 % de 1 150 Go.
 
-### 5.7 Effet des leviers structurels
+Démonstration : S2 = 2 611 + 326 + 1 573 + 467 + 310 + 5 481 + 307 + 2 501 = 13 576 € < 15 000 €, soit 0,0136 € par MAU et par mois < 0,015 €. La marge est de 1 424 € ; elle reste de 1 049 € si l'exercice d'A2 échoue.
+
+Conditions de S2 : levée de la condition suspensive d'A2 ; mesure du facteur d'index pour O-IDX ; disponibilité générale du stockage hiérarchisé de Kafka pour O-KTS ; décision d'architecture sur O-HIST, avec l'exemption de NFR-PERF-05 pour les curseurs de plus de 7 jours. Sans O-HIST, le budget n'est tenu qu'à 0,9 % près (S2a), marge insuffisante au regard de la sensibilité.
+
+### 5.9 Sensibilité de S2
+
+| Variation | Effet sur S2 | S2 résultant | Budget tenu |
+| --- | ---: | ---: | --- |
+| Taux de change à la parité (1 € = 1 $) | +1 164 € | 14 740 € | Oui |
+| Taux de change d'équilibre | — | 15 000 € à 1 € = 0,9827 $ | Limite |
+| Trafic +20 % (messages, sortie, inter-AZ, incréments KEDA) | +1 086 € | 14 662 € | Oui |
+| Trois téléchargements par pièce jointe au lieu de deux | +857 € | 14 433 € | Oui |
+| Échec de l'exercice d'A2 | +375 € | 13 951 € | Oui |
+| O-HIST non retenu (S2a) | +1 289 € | 14 865 € | Oui, à 0,9 % près |
+| O-HIST non retenu et trafic +20 % | +2 375 € | 15 951 € | Non |
+
+La sortie Internet reste le premier facteur de risque : elle croît linéairement avec l'usage et n'est pas couverte par les engagements. La marge de S2 absorbe une croissance de trafic d'environ 26 % (1 424 € rapportés aux 1 086 € de +20 %).
+
+### 5.10 Coût complet d'exploitation
+
+NFR-COST-01 ne couvre que les services d'infrastructure AWS de production et de reprise. Le coût complet d'exploitation y ajoute le support nécessaire à l'exploitation de la plateforme ; il est suivi séparément (NFR-COST-02).
+
+| Rubrique | S0 | S2 | S2 sans A2 |
+| --- | ---: | ---: | ---: |
+| Infrastructure (NFR-COST-01) | 15 739 € | 13 576 € | 13 951 € |
+| Plan de support AWS Business | 1 378 € (1 496 $) | 1 227 € (1 332 $) | 1 253 € (1 360 $) |
+| Coût complet chiffré | 17 117 € | 14 803 € | 15 204 € |
+| Coût complet par MAU et par mois | 0,0171 € | 0,0148 € | 0,0152 € |
+
+Le support Business est calculé sur la grille publique du palier (10 % des 10 000 premiers dollars de dépense mensuelle, 7 % de 10 000 à 80 000 $). Cette grille n'est pas issue des fichiers de prix du §5.2 et doit être confirmée à la souscription. Ce palier est le minimum compatible avec une exploitation 24 h sur 24 (support technique permanent, délai de réponse d'une heure pour un système de production en panne). Postes du coût complet non chiffrés ici : outillage d'astreinte et de gestion des incidents, environnements hors production, main-d'œuvre d'exploitation.
+
+### 5.11 Effet des leviers structurels
 
 Ces leviers sont déjà intégrés à S0. Chaque effet est calculé par rapport à un contre-modèle qui en est privé, toutes choses égales par ailleurs.
 
@@ -515,20 +627,7 @@ Ces leviers sont déjà intégrés à S0. Chaque effet est calculé par rapport 
 
 La somme de ces effets, calculés séparément, atteint 7 140 € par mois. Ils sont nécessaires, mais ne suffisent pas, puisque S0 reste au-dessus du budget.
 
-### 5.8 Sensibilité
-
-| Variation | Effet sur S1 | S1 résultant | Budget tenu |
-| --- | ---: | ---: | --- |
-| Taux de change à la parité (1 € = 1 $) | +1 230 € | 15 562 € | Non |
-| Taux de change d'équilibre | — | 15 000 € à 1 € = 1,0375 $ | Limite |
-| Trafic +20 % (messages, sortie, inter-AZ, incréments KEDA) | +1 086 € | 15 418 € | Non |
-| Trois téléchargements par pièce jointe au lieu de deux | +857 € | 15 189 € | Non |
-| Plan de support Business imputé au budget | +1 280 € | 15 612 € | Non |
-| P2 ajouté à S1 | −225 € | 14 107 € | Oui |
-
-La sortie Internet est le premier facteur de risque : elle croît linéairement avec l'usage et n'est pas couverte par les engagements. Une croissance de trafic de plus de 12 % (668 € de marge rapportés aux 1 086 € de +20 %) consomme la marge de S1.
-
-### 5.9 Politique d'engagement
+### 5.12 Politique d'engagement
 
 ### DEC-28 — Politique d'engagement et d'optimisation du socle d'infrastructure
 
@@ -547,12 +646,12 @@ Décision : la capacité stable est couverte par des engagements dimensionnés s
 | --- | --- |
 | Latence | Sans incidence : les engagements portent sur la facturation, non sur les instances. Les incréments restent disponibles à la demande pour KEDA. |
 | Sécurité | Sans incidence. |
-| FinOps | 2 879 € par mois d'économie par rapport à la demande (§5.7). Le Compute Savings Plan s'applique à toutes les familles et tailles d'instances d'une région : il ne fige pas le choix d'instance. |
+| FinOps | 2 879 € par mois d'économie par rapport à la demande (§5.11). Le Compute Savings Plan s'applique à toutes les familles et tailles d'instances d'une région : il ne fige pas le choix d'instance. |
 | Complexité d'implémentation | Un engagement de 3 ans engage la dépense si la plateforme est arrêtée ou migre ; ce risque est accepté pour la seule capacité de données, que tout scénario de poursuite conserve. Revue trimestrielle de la couverture et du taux d'utilisation des engagements. |
 
 Alternatives écartées : Savings Plan 3 ans sur l'ensemble du parc (planchers non encore validés par les tests de charge) ; instances Spot pour les incréments KEDA (interruptions pendant les pointes, au moment où la capacité est nécessaire ; à réexaminer pour les consommateurs non critiques après la phase 2).
 
-### 5.10 Gouvernance des coûts
+### 5.13 Gouvernance des coûts
 
 | Mécanisme | Mise en œuvre | Seuil |
 | --- | --- | --- |
@@ -569,7 +668,8 @@ Alternatives écartées : Savings Plan 3 ans sur l'ensemble du parc (planchers n
 | DEC-25 | Protection volumétrique L7 par Shield Standard et chemin de repli pré-provisionné | §4.1 |
 | DEC-26 | Pas de réservation de capacité permanente en région de reprise | §4.2 |
 | DEC-27 | Clés de signature des jetons hors KMS, protégées par une clé KMS | §4.3 |
-| DEC-28 | Politique d'engagement et d'optimisation du socle d'infrastructure | §5.9 |
-| A1, A2, P1, P2 | Leviers d'arbitrage budgétaire | §5.6 |
-| S0, S1 | Scénarios de coût | §5.4 à §5.6 |
+| DEC-28 | Politique d'engagement et d'optimisation du socle d'infrastructure | §5.12 |
+| A1, A2, P1 (P1-A à P1-C), P2 | Leviers d'arbitrage budgétaire | §5.6 |
+| O-IDX, O-KTS, O-HIST | Options de réduction du coût de conservation | §5.7 |
+| S0, S2 | Scénarios de coût (S1, retiré au prompt 5) | §5.4, §5.8 |
 | F-36, F-37 | Flux de révocation automatique des pairs WireGuard | §3.8 et §9.1 de [02](02-architectures-couplees.md) |

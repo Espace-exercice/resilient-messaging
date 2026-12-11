@@ -2,7 +2,7 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Livré (prompt 1), révisé (prompt 2 : arbitrages de résilience ; prompt 4 : limitation de débit, budget) |
+| Statut | Livré (prompt 1), révisé (prompt 2 : arbitrages de résilience ; prompt 4 : limitation de débit, budget ; prompt 5 : révocation temps réel, critères d'acceptation de la limitation de débit, H-08, rétention des pièces jointes, budget) |
 | Référentiel | [CLAUDE.md](../CLAUDE.md) |
 | Documents liés | [README.md](../README.md), [02 — Architectures couplées](02-architectures-couplees.md), [03 — Données et flux](03-donnees-et-flux.md), [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md) |
 | Identifiants introduits | `H-xx`, `BC-xx`, `NFR-xxx-xx`, `SLI-xx`, `SLO-xx`, `S-xx`, `PO-xx`, `DEC-01` et `DEC-02` |
@@ -53,7 +53,7 @@ Les hypothèses `H-xx` sont des paramètres de dimensionnement, et non des exige
 | H-05 | Débit nominal | 5 000 msg/s | Référence | §4, débit soutenu en heure de pointe |
 | H-06 | Capacité installée | 7 500 msg/s | Dérivée | Le débit nominal doit être tenu après perte d'une AZ : 5 000 / 2 AZ = 2 500 msg/s par AZ, × 3 AZ = 7 500 msg/s |
 | H-07 | Volume quotidien | 72 000 000 messages | Dérivée | Équivalent de 4 h au débit nominal : 5 000 × 14 400 s. Moyenne journalière 833 msg/s, rapport pic/moyenne de 6, soit 144 messages envoyés par DAU et par jour |
-| H-08 | Taille moyenne d'un message stocké | 1 Ko | Hypothèse | Contenu MLS chiffré, métadonnées et entrées d'index |
+| H-08 | Taille moyenne d'un message stocké | 1 Ko | Hypothèse | Contenu MLS chiffré et métadonnées de la ligne, hors index ; les index sont comptés par le facteur 1,5 de H-10 |
 | H-09 | Rétention serveur des messages | 30 jours | Hypothèse | Le serveur conserve le chiffré le temps d'atteindre les terminaux hors ligne ; l'historique de long terme réside sur les terminaux (paramètre arbitré, PO-01) |
 | H-10 | Volume PostgreSQL utile | 3,24 To par nœud | Dérivée | 72 000 000 × 1 Ko = 72 Go/jour ; × 30 jours = 2,16 To ; × 1,5 pour les index = 3,24 To |
 | H-11 | Rétention Kafka | 7 jours | Hypothèse | Couvre le rejeu vers PostgreSQL et la reconstruction en région de reprise |
@@ -63,6 +63,7 @@ Les hypothèses `H-xx` sont des paramètres de dimensionnement, et non des exige
 | H-15 | Diffusion maximale d'un message | 750 terminaux | Dérivée | Groupe de 500 membres × 1,5 terminal (H-03) |
 | H-16 | Requêtes HTTP au pic | 21 000 req/s | Dérivée | Voir le tableau 2.1 |
 | H-17 | Pièces jointes | 720 000 par jour, 360 Go/jour | Hypothèse | 1 % des messages (H-07), taille moyenne 500 Ko ; plafond de 100 Mio par fichier |
+| H-25 | Rétention des pièces jointes | 30 jours | Hypothèse | Politique propre, indépendante de H-09 : une révision de la rétention des messages ne la modifie pas ; un message conservé au-delà de H-25 présente sa pièce jointe comme expirée. Les objets orphelins restent purgés après 24 h (NFR-SEC-10) |
 
 ### 2.1 Composition des requêtes HTTP au pic (H-16)
 
@@ -72,13 +73,13 @@ Les hypothèses `H-xx` sont des paramètres de dimensionnement, et non des exige
 | `POST /v1/delivery-acks` | 10 000 req/s | 20 000 remises/s (H-14) regroupées par terminal sur une fenêtre de 2 s, à 2 remises par lot en moyenne |
 | `PUT /v1/conversations/{conversation_id}/read-pointer` | 2 500 req/s | Une avancée de pointeur pour 4 remises, la lecture étant regroupée par conversation affichée |
 | `GET /v1/sync` | 2 500 req/s | Resynchronisations après reconnexion et terminaux en long-polling (5 % des connexions, soit 7 500 terminaux) |
-| `POST /v1/realtime/tokens` | 500 req/s | Renouvellement groupé du jeton de connexion et des jetons de souscription toutes les 300 s (DEC-23 dans [02](02-architectures-couplees.md)) : 150 000 connexions (H-04) / 300 s |
+| `POST /v1/realtime/tokens` | 500 req/s | Établissement des connexions temps réel : 150 000 connexions (H-04) pour une durée moyenne de connexion de 300 s, hypothèse majorante pour un parc majoritairement mobile, à mesurer en phase 2. Le maintien des connexions établies ne passe pas par l'edge : Centrifugo le revalide toutes les 300 s auprès de `sync-api` par son proxy de rafraîchissement (DEC-23 dans [02](02-architectures-couplees.md)) |
 | Rafraîchissement du jeton d'accès (royaume `public` de Keycloak) | 500 req/s | Jeton d'accès de 300 s au plus (NFR-SEC-03) : 150 000 terminaux connectés / 300 s |
 | Total | 21 000 req/s | Hors pièces jointes, dont les octets ne transitent pas par l'edge |
 
 ### 2.2 Hypothèses de capacité de la limitation de débit
 
-Les quotas de limitation de débit sont des hypothèses de capacité, au même titre que H-01 à H-17 : ils fixent un ordre de grandeur pour le dimensionnement des compteurs et pour les campagnes de test, sans valeur contractuelle. Le contrat [OpenAPI](../api/openapi.yaml) les reprend à titre indicatif dans l'extension `x-rate-limit` ; un client ne doit pas en dépendre et se règle sur les en-têtes `RateLimit-*` qu'il reçoit.
+Les quotas de limitation de débit sont des hypothèses de capacité, au même titre que les autres hypothèses de ce chapitre : ils fixent un ordre de grandeur pour le dimensionnement des compteurs et pour les campagnes de test, sans valeur contractuelle. Le contrat [OpenAPI](../api/openapi.yaml) les reprend à titre indicatif dans l'extension `x-rate-limit` ; un client ne doit pas en dépendre et se règle sur les en-têtes `RateLimit-*` qu'il reçoit.
 
 Deux niveaux s'appliquent cumulativement à chaque opération, sur une fenêtre de 60 s :
 
@@ -93,14 +94,22 @@ Deux niveaux s'appliquent cumulativement à chaque opération, sur une fenêtre 
 | H-21 | `POST /v1/delivery-acks` | 60 | 120 | 30 par minute : un lot toutes les 2 s | Double du besoin nominal ; le plafond par utilisateur couvre quatre terminaux au besoin nominal |
 | H-22 | `POST /v1/attachments/presigned-url` | 30 | 60 | 0,02 par minute : 1 % des messages (H-17) | Envoi groupé de 10 pièces jointes, répété trois fois |
 | H-23 | `GET /v1/attachments/{attachment_id}/download-url` | 120 | 240 | 0,04 par minute : deux téléchargements par pièce jointe | Défilement d'une conversation riche en pièces jointes |
-| H-24 | `POST /v1/realtime/tokens` | 30 | 60 | 0,2 par minute : un renouvellement toutes les 300 s (DEC-23) | Reconnexions répétées, espacées par l'attente exponentielle du terminal |
+| H-24 | `POST /v1/realtime/tokens` | 30 | 60 | 0,2 par minute : un établissement de connexion pour 300 s de connexion en moyenne (DEC-23) | Reconnexions répétées, espacées par l'attente exponentielle du terminal ; chaque jeton de connexion est à usage unique |
 
 Règles indépendantes des valeurs, exigées par NFR-SEC-11, NFR-SEC-13 et NFR-SEC-14 et mises en œuvre par DEC-24 dans [02 — Architectures couplées](02-architectures-couplees.md) :
 
 - Cohérence : un compteur est unique par clé (opération, niveau, identifiant, fenêtre) et partagé par toutes les instances Envoy des trois AZ. Aucune instance ne tient de compteur propre en régime nominal.
-- Non-contournement : chaque requête incrémente les deux compteurs et est refusée dès que l'un d'eux dépasse sa limite. L'identité provient du jeton vérifié par OPA, jamais d'un en-tête ou d'un paramètre fourni par le client.
+- Non-contournement : chaque requête est évaluée d'abord sur le quota du terminal, puis, si elle l'a passé, sur le plafond de l'utilisateur ; elle est refusée dès que l'un des deux est atteint. Une requête refusée par le quota du terminal ne consomme pas le plafond de l'utilisateur : un terminal défaillant ne prive pas les autres terminaux de l'utilisateur. L'identité provient du jeton vérifié par OPA, jamais d'un en-tête ou d'un paramètre fourni par le client.
+- Atomicité : l'incrément d'un compteur et le contrôle du seuil forment une seule opération atomique sur ElastiCache ; la décision porte sur la valeur renvoyée par l'incrément, sans lecture préalable, ce qui exclut toute perte de mise à jour entre requêtes concurrentes (NFR-SEC-17).
+- Résilience : la perte d'un nœud ou d'une AZ ElastiCache provoque la promotion du réplica du shard concerné ; les incréments non encore répliqués peuvent être perdus, ce qui réinitialise au plus une fenêtre de 60 s pour les clés de ce shard (NFR-SEC-17).
+- Indisponibilité du comptage : comportement différencié par classe d'opération, défini dans le tableau ci-dessous.
 - Refus : réponse `429` au format RFC 9457 (type `rate-limited`), avec `Retry-After` égal au délai restant avant la réinitialisation du compteur dépassé. Les en-têtes `RateLimit-*` décrivent la politique la plus proche de l'épuisement.
 - Reprise côté terminal : politique de NFR-SEC-14.
+
+| Classe | Opérations | Comportement si le contrôle de quota ne peut pas être effectué | Justification |
+| --- | --- | --- | --- |
+| Sensible | `POST /v1/attachments/presigned-url`, `POST /v1/realtime/tokens` | Refus : `503`, type `service-unavailable`, avec `Retry-After`. Le terminal garde la pièce jointe en file (comme en FM-12) ou passe en long-polling (FM-04) | Ouverture d'une capacité coûteuse ou durable (stockage S3, connexion de plusieurs heures) : aucune émission sans contrôle |
+| Dégradable | `POST /v1/messages`, `GET /v1/sync`, `PUT /v1/conversations/{conversation_id}/read-pointer`, `POST /v1/delivery-acks`, `GET /v1/attachments/{attachment_id}/download-url` | Admission sous des seaux locaux par pod Envoy à 50 % des quotas, pour le terminal comme pour l'utilisateur ; admission globale bornée par le délestage N3 ; alerte à l'entrée et à la sortie du mode | Un refus ferait d'ElastiCache un point unique de défaillance du chemin d'écriture, contraire à DEC-11 et au mode dégradé de S-05 ; les abus restent bornés par les seaux locaux et l'idempotence |
 
 Les valeurs définitives sont arrêtées à l'issue des campagnes de charge, à partir de trois mesures : les percentiles de latence (NFR-PERF-01 à NFR-PERF-05) avec la limitation active, le taux de refus `429` sur des profils d'usage légitimes simulés, et la consommation de ressources de la limitation elle-même (processeur des pods Envoy et du service de limitation, opérations ElastiCache par seconde). Une valeur révisée met à jour ce tableau et l'extension `x-rate-limit` du contrat, sans changement de version de l'API.
 
@@ -215,6 +224,7 @@ La somme des p99 par segment majore le p99 de la somme : le budget est donc cons
 | NFR-PERF-05 | Synchronisation différentielle `GET /v1/sync` avec `limit=100` et `wait_seconds=0` | p99 < 100 ms côté serveur, soit la moitié du budget de bout en bout | Test de charge ciblé ; histogrammes Envoy |
 | NFR-PERF-06 | Traitement client d'une trame reçue : déchiffrement MLS dans le Web Worker, écriture IndexedDB, rendu | p95 < 50 ms sur le terminal de référence (mobile milieu de gamme) | Banc de performance client automatisé ; métriques RUM |
 | NFR-PERF-07 | Affichage des conversations au démarrage hors ligne, depuis IndexedDB | p75 < 1 s sur le terminal de référence | Banc de performance client, réseau coupé |
+| NFR-PERF-08 | Coût de la limitation de débit sous charge | À 21 000 req/s (H-16) puis à 31 500 req/s (1,5 × H-16) : surcoût de latence p99 ≤ 2 ms par rapport au même test sans limitation, débit admis identique, 0 erreur du service de limitation ; processeur du service de limitation ≤ 60 % et d'ElastiCache ≤ 50 % ; la limitation n'est jamais le premier composant saturé | Test de charge comparatif avec et sans limitation, puis avec coupure d'ElastiCache pour vérifier les deux classes de comportement |
 
 ### 4.3 Capacité et élasticité
 
@@ -267,6 +277,9 @@ La somme des p99 par segment majore le p99 de la somme : le budget est donc cons
 | NFR-SEC-12 | Maintien en condition du WAF embarqué | Règles OWASP CRS alignées sur la dernière version publiée sous 30 jours ; règle d'urgence (patch virtuel) en production sous 24 h après la publication d'une vulnérabilité critique exploitée ; 100 % des blocages journalisés avec l'identifiant de règle | Revue mensuelle des versions ; exercice semestriel de patch virtuel ; contrôle des journaux WAF |
 | NFR-SEC-13 | Limitation de débit à deux niveaux | Quota par terminal et plafond par utilisateur appliqués cumulativement à chaque opération (§2.2) ; compteurs partagés par toutes les instances Envoy des 3 AZ, d'où au plus 1 % de requêtes acceptées au-delà d'une limite en régime nominal ; un utilisateur qui répartit ses requêtes sur plusieurs terminaux et plusieurs pods Envoy ne dépasse pas son plafond | Test de charge multi-terminaux réparti sur les 3 AZ, comparaison des requêtes acceptées aux limites ; taux de refus 429 inférieur à 0,1 % sur les profils légitimes simulés |
 | NFR-SEC-14 | Reprise du terminal après un refus 429 | Aucune nouvelle tentative de l'opération avant `Retry-After` augmenté d'une gigue aléatoire de 0 à 20 %, puis attente exponentielle de [02](02-architectures-couplees.md), §4.3, avec `Retry-After` pour plancher ; aucune perte : message conservé dans la file d'émission sous la même `Idempotency-Key`, pointeurs regroupés (seule la valeur la plus haute par conversation est renvoyée) ; ralentissement préventif lorsque `RateLimit-Remaining` atteint 0 | Tests du Sync Engine sous refus injectés ; contrôle de l'absence de rafale à l'échéance de `Retry-After` |
+| NFR-SEC-15 | Révocation des accès temps réel | Déconnexion d'une connexion établie ≤ 1 s au p99 après l'événement de révocation (terminal, compte, retrait d'un membre pour sa souscription), et ≤ 300 s dans tous les cas ; 0 connexion ouverte avec un jeton émis avant la révocation ; 0 réutilisation d'un jeton de connexion déjà consommé | Tests automatisés de révocation sous charge : horodatage de l'événement et de la fermeture ; tentative de connexion avec un ancien jeton et avec un jeton rejoué |
+| NFR-SEC-16 | Révocation d'un accès d'exploitation | ≤ 5 s au p99 entre l'événement de révocation (alerte Suricata ou décision du portail) et l'impossibilité effective d'utiliser le tunnel, mesurée par l'échec de paquets de sonde émis toutes les 100 ms dans le tunnel | Test mensuel par signature Suricata de test ; mesure de l'intervalle entre l'horodatage de l'alerte et le premier paquet de sonde perdu sans reprise |
+| NFR-SEC-17 | Comptage de la limitation de débit | Incrément et contrôle de seuil atomiques ; perte d'un nœud ou d'une AZ ElastiCache sans interruption au-delà de la bascule (≤ 60 s, S-05), avec au plus une fenêtre de 60 s réinitialisée par clé ; comportement en cas d'indisponibilité conforme à la classe de l'opération (§2.2) | Test de concurrence sur une même clé (requêtes acceptées ≤ limite + nombre de pods Envoy) ; bascule ElastiCache provoquée pendant un test de charge ; coupure d'ElastiCache avec contrôle des réponses par classe |
 
 ### 4.7 Protection des données personnelles
 
@@ -289,7 +302,8 @@ La somme des p99 par segment majore le p99 de la somme : le budget est donc cons
 
 | ID | Exigence | Seuil | Vérification |
 | --- | --- | --- | --- |
-| NFR-COST-01 | Budget d'infrastructure | < 15 000 € par mois, soit < 0,015 € / MAU / mois ; modèle détaillé dans [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md), §5 ; tenue conditionnée à l'arbitrage PO-08 | Rapport mensuel AWS Cost Explorer par étiquette de contexte ; détection d'anomalies |
+| NFR-COST-01 | Budget d'infrastructure | < 15 000 € par mois, soit < 0,015 € / MAU / mois, pour les seuls services d'infrastructure AWS de production et de reprise ; modèle détaillé dans [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md), §5 ; tenue conditionnée à l'arbitrage PO-08 | Rapport mensuel AWS Cost Explorer par étiquette de contexte ; détection d'anomalies |
+| NFR-COST-02 | Coût complet d'exploitation | Suivi distinct de NFR-COST-01 : infrastructure, plan de support AWS et outillage d'exploitation ventilés séparément, chacun rapporté au MAU ; 100 % de la dépense mensuelle classée dans l'une de ces rubriques | Rapport mensuel de coûts ; contrôle de la ventilation |
 | NFR-MAINT-01 | Primauté des contrats | 0 changement incompatible des contrats OpenAPI et AsyncAPI sans nouvelle version majeure | Détection des ruptures de contrat dans la chaîne d'intégration |
 | NFR-MAINT-02 | Indépendance des déploiements | Chaque unité déployable est livrée sans redéploiement des autres | Revue de la chaîne de déploiement |
 | NFR-MAINT-03 | Infrastructure décrite par le code | 100 % des ressources AWS et Kubernetes créées depuis un dépôt versionné ; 0 modification manuelle en production | Détection de dérive quotidienne |
@@ -344,7 +358,7 @@ Conformément au §4 de [CLAUDE.md](../CLAUDE.md), le RPO est distingué par nat
 | S-07 | Perte d'une AZ | 0 | ≤ 60 s | Détection ≤ 20 s (2 contrôles de santé à 10 s) ; promotions PostgreSQL et Kafka < 10 s, en parallèle ; reconnexion de 50 000 terminaux en 10 s à 5 000 connexions/s ; total ≤ 40 s, marge 20 s |
 | S-08 | Perte de la région primaire | ≤ 1 s (données transactionnelles) ; ≤ 15 min (pièces jointes) | ≤ 30 min | Voir DEC-02 et la procédure de [02](02-architectures-couplees.md), §11 : décision ≤ 10 min, promotion des données ≤ 10 min, montée en charge et bascule du trafic ≤ 10 min. Les pièces jointes non encore répliquées sont réémises depuis la copie conservée par le terminal émetteur (DEC-21) |
 | S-09 | Perte du VPN ou du Bastion | Sans objet | ≤ 15 min | Aucun effet sur le plan Public ; reconstruction depuis une image durcie par groupe d'autoscaling, en moins de 5 min, puis contrôles d'intégrité ; procédure de bris de glace documentée |
-| S-10 | Corruption logique ou erreur humaine | ≤ 60 s | ≤ 4 h | Restauration PITR par archivage WAL (`archive_timeout` de 60 s) ; 3,24 To (H-10) à 500 Mo/s = 1 h 48 min, puis rejeu WAL et Kafka (7 jours, H-11) ; total ≤ 4 h |
+| S-10 | Corruption logique ou erreur humaine | ≤ 60 s | ≤ 4 h | Restauration PITR par archivage WAL (`archive_timeout` de 60 s) ; 3 373 Go (H-10, partition de marge et tables de pointeurs, §5.6 de [04](04-securite-mitre-finops.md)) à 500 Mo/s = 1 h 52 min, puis rejeu WAL et Kafka (7 jours, H-11) ; total ≤ 4 h |
 
 ### DEC-02 — Région primaire à Paris, région de reprise à Francfort en pilot light
 
@@ -354,7 +368,7 @@ Décision : la région primaire est `eu-west-3` (Paris), sur 3 AZ. La région de
 | --- | --- |
 | Latence | Aucune écriture synchrone inter-régions sur le chemin critique : le budget de 25 ms de L5 reste intra-régional. Paris et Francfort sont distants d'environ 10 ms, ce qui permet un retard de réplication très inférieur à la seconde. |
 | Sécurité | Les deux régions sont dans l'Union européenne (NFR-PRIV-01). La bascule manuelle évite un double primaire en cas de partition entre régions. |
-| FinOps | Le pilot light limite le coût permanent au stockage répliqué, à 3 brokers Kafka, à un standby cluster PostgreSQL de 2 membres et à un plan de contrôle EKS minimal, sans dupliquer la flotte applicative. Le chiffrage figure dans [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md) : 3 470 € par mois dans le scénario S0, soit 22 % du total. |
+| FinOps | Le pilot light limite le coût permanent au stockage répliqué, à 3 brokers Kafka, à un standby cluster PostgreSQL de 2 membres et à un plan de contrôle EKS minimal, sans dupliquer la flotte applicative. Le chiffrage figure dans [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md) : 3 470 € par mois dans le scénario S0, soit 22 % du total ; 2 501 € dans le scénario S2, qui réduit le pilot light (A2) sous condition d'un exercice de reprise régionale démontré (§5.6). |
 | Complexité d'implémentation | Le RPO ≤ 1 s repose sur une seule grandeur surveillée, le retard de MirrorMaker 2. La procédure de reprise est scriptée et exercée chaque trimestre. Un actif-actif multi-région imposerait un ordonnancement global des Commits MLS et des `msg_id`, hors de portée de la cible de 12 semaines. |
 
 Alternatives écartées : actif-actif multi-région (ordonnancement global, coût doublé) ; sauvegarde et restauration seules (RPO ≤ 1 s inatteignable) ; warm standby à pleine capacité (coût permanent sans bénéfice sur le RTO de 30 min).
@@ -368,11 +382,11 @@ Statuts : « Couvert » (mécanisme d'architecture identifié et vérifiable), �
 | Caractéristique | Sous-caractéristiques visées | Exigences | Mécanismes d'architecture | Statut |
 | --- | --- | --- | --- | --- |
 | Adéquation fonctionnelle | Complétude, exactitude | NFR-RES-02, NFR-RES-03 | Idempotence par `client_msg_id`, filigrane de stabilité, pointeurs High-Water Mark | Couvert |
-| Efficacité de performance | Comportement temporel, utilisation des ressources, capacité | NFR-PERF-01 à 07, NFR-SCAL-01 à 03 | Budget de latence par segment, écriture log-first, autoscaling KEDA, nœuds Graviton | Couvert |
+| Efficacité de performance | Comportement temporel, utilisation des ressources, capacité | NFR-PERF-01 à 08, NFR-SCAL-01 à 03 | Budget de latence par segment, écriture log-first, autoscaling KEDA, nœuds Graviton | Couvert |
 | Compatibilité | Coexistence, interopérabilité | NFR-COMP-01, NFR-MAINT-01 | Contrats OpenAPI 3.1.0 et AsyncAPI 3.0.0, MLS normalisé, Web Push normalisé | Couvert |
 | Capacité d'interaction | Accessibilité, protection contre les erreurs de l'utilisateur | NFR-UX-01, NFR-PERF-07 | Offline-first, file d'émission locale, accessibilité WCAG 2.2 AA | Partiel |
 | Fiabilité | Disponibilité, tolérance aux pannes, récupérabilité | NFR-DISP-01 à 04, NFR-RES-01 à 07 | 3 AZ, Patroni synchrone strict, Kafka répliqué, modes dégradés, région de reprise | Couvert |
-| Sécurité | Confidentialité, intégrité, non-répudiation, authenticité, imputabilité, résistance | NFR-SEC-01 à 14, NFR-OBS-04 | MLS, DPoP, mTLS SPIFFE, OPA, Falco, journal WORM | Couvert |
+| Sécurité | Confidentialité, intégrité, non-répudiation, authenticité, imputabilité, résistance | NFR-SEC-01 à 17, NFR-OBS-04 | MLS, DPoP, mTLS SPIFFE, OPA, Falco, journal WORM | Couvert |
 | Maintenabilité | Modularité, modifiabilité, testabilité | NFR-MAINT-01 à 03 | Bounded contexts (DEC-01), primauté des contrats, infrastructure décrite par le code | Couvert |
 | Flexibilité | Adaptabilité, scalabilité, installabilité | NFR-SCAL-03, NFR-SCAL-04 | Services sans état, KEDA, conteneurs ARM64 multi-AZ | Couvert |
 | Sûreté | Contraintes opérationnelles, retour à un état sûr | NFR-RES-06, NFR-SEC-07 | Délestage N1 à N3, quarantaine réseau automatique | Couvert |
@@ -396,7 +410,7 @@ La matrice retient les mesures sur lesquelles l'architecture a une incidence dir
 | 8.2 | Droits d'accès privilégiés | Comptes nominatifs à privilèges limités dans le temps, rebond obligatoire par le Bastion | NFR-SEC-06 | Couvert |
 | 8.3 | Restriction d'accès à l'information | Chiffrement MLS, autorisation objet, schémas privés par contexte | NFR-SEC-04 | Couvert |
 | 8.5 | Authentification sécurisée | TLS 1.3, DPoP, mTLS SPIFFE | NFR-SEC-01 à 03 | Couvert |
-| 8.6 | Dimensionnement | Hypothèses H-01 à H-24, capacité N+1 par AZ (H-06), KEDA | NFR-SCAL-01 à 03 | Couvert |
+| 8.6 | Dimensionnement | Hypothèses H-01 à H-25, capacité N+1 par AZ (H-06), KEDA | NFR-SCAL-01 à 03 | Couvert |
 | 8.8 | Gestion des vulnérabilités techniques | Analyse des images, mises à jour progressives, balayage externe | NFR-SEC-05 | Partiel |
 | 8.9 | Gestion des configurations | Infrastructure décrite par le code, détection de dérive | NFR-MAINT-03 | Couvert |
 | 8.12 | Prévention de la fuite de données | Aucun contenu en clair côté serveur ; politiques de sortie Cilium par nom de domaine | NFR-SEC-04 | Couvert |
@@ -417,21 +431,21 @@ La matrice retient les mesures sur lesquelles l'architecture a une incidence dir
 | Pilier | Principes appliqués | Mécanismes | Exigences | Écart résiduel |
 | --- | --- | --- | --- | --- |
 | Excellence opérationnelle | Opérations décrites par le code, changements fréquents et réversibles, apprentissage sur incident | Infrastructure décrite par le code, déploiements progressifs, SLO et budget d'erreur, revues post-incident | NFR-MAINT-02, NFR-MAINT-03, NFR-DISP-04 | Procédures d'exploitation à rédiger en phase 4 |
-| Sécurité | Identité forte, traçabilité, sécurité à chaque couche, protection des données en transit et au repos | Zero Trust, DPoP, SPIFFE, OPA, MLS, KMS, Falco, Suricata, WORM | NFR-SEC-01 à 14 | Risques résiduels de la couverture MITRE ATT&CK de [04](04-securite-mitre-finops.md), §3 |
+| Sécurité | Identité forte, traçabilité, sécurité à chaque couche, protection des données en transit et au repos | Zero Trust, DPoP, SPIFFE, OPA, MLS, KMS, Falco, Suricata, WORM | NFR-SEC-01 à 17 | Risques résiduels de la couverture MITRE ATT&CK de [04](04-securite-mitre-finops.md), §3 |
 | Fiabilité | Reprise automatique, test des procédures de reprise, mise à l'échelle horizontale | 3 AZ, Patroni, Kafka répliqué, modes dégradés, région de reprise | NFR-DISP-01 à 03, NFR-RES-01 à 07 | Bascule régionale manuelle (choix assumé, DEC-02) |
-| Efficacité de performance | Architectures sans serveur ou élastiques, expérimentation, sympathie mécanique | Graviton ARM64, HTTP/3, KEDA, écriture log-first | NFR-PERF-01 à 07 | Mesures de référence à établir en phase 2 |
-| Optimisation des coûts | Modèle de consommation, mesure de l'efficacité, attribution des dépenses | KEDA, pilot light, étiquetage par contexte, Graviton | NFR-COST-01 | Socle chiffré au-dessus du budget de 4,9 %, arbitrage PO-08 |
+| Efficacité de performance | Architectures sans serveur ou élastiques, expérimentation, sympathie mécanique | Graviton ARM64, HTTP/3, KEDA, écriture log-first | NFR-PERF-01 à 08 | Mesures de référence à établir en phase 2 |
+| Optimisation des coûts | Modèle de consommation, mesure de l'efficacité, attribution des dépenses | KEDA, pilot light, étiquetage par contexte, Graviton | NFR-COST-01 | Socle chiffré au-dessus du budget de 4,9 % ; scénario S2 sous le budget, conditionné par PO-08 |
 | Durabilité | Maximisation de l'utilisation, matériel efficient | Graviton, autoscaling, rétentions bornées (H-09, H-11) | NFR-SCAL-03 | Indicateurs carbone non suivis à ce stade |
 
 ## 8. Points ouverts et arbitrages
 
 | ID | Sujet | Statut | Décision ou proposition |
 | --- | --- | --- | --- |
-| PO-01 | Rétention serveur de 30 jours (H-09) | Arbitré (prompt 2) | Conservée comme paramètre de dimensionnement, révisable sans modifier les exigences de référence. |
+| PO-01 | Rétention serveur de 30 jours (H-09) | Arbitré (prompts 2 et 5) | Conservée à 30 jours. La réduction proposée au prompt 4 (P1, 21 jours) est refusée provisoirement : elle exige la validation explicite du responsable produit, puis la vérification de la compatibilité légale et contractuelle, une information claire des utilisateurs et le maintien des politiques propres des pièces jointes (H-25), des sauvegardes et du journal d'audit. Chiffrages comparatifs à 21, 30 et 45 jours au §5.6 de [04](04-securite-mitre-finops.md). |
 | PO-02 | RPO des pièces jointes en cas de perte de région | Arbitré (prompt 2) | Le §4 de [CLAUDE.md](../CLAUDE.md) distingue le RPO des données transactionnelles (≤ 1 s) de celui des objets binaires (≤ 15 min). Un message n'est jamais réputé plus durable que ses pièces jointes (NFR-RES-09, DEC-21). |
 | PO-03 | Qualification SecNumCloud | Ouvert | Non visée : l'hébergement AWS est acté. Le chiffrement de bout en bout et la maîtrise des clés par KMS limitent l'exposition aux législations extraterritoriales. Arbitrage attendu du RSSI et de la direction juridique. |
 | PO-04 | Durée de conservation du journal d'audit | Arbitré (prompt 2) | 365 jours, conservés comme paramètre de dimensionnement ; la conformité aux obligations de conservation des données de connexion reste à confirmer par le DPO. |
 | PO-05 | Validation de la promotion PostgreSQL en moins de 10 s | Ouvert jusqu'à la campagne de chaos engineering | Objectif maintenu, budget non validé (NFR-RES-08). Si aucun réglage compatible avec la sûreté ne tient l'objectif, la décision actée n° 5 est réexaminée. |
 | PO-06 | Protection contre les attaques volumétriques applicatives | Arbitré (prompt 4) | DEC-25 dans [04](04-securite-mitre-finops.md) : AWS Shield Standard sur les adresses Global Accelerator et chemin de repli pré-provisionné CloudFront et AWS WAF, activé par DNS en 10 min au plus ; AWS Shield Advanced non retenu (3 000 $ par mois, soit 2 764 € et 18 % du budget). |
 | PO-07 | Garantie de capacité EC2 en région de reprise | Arbitré (prompt 4) | DEC-26 dans [04](04-securite-mitre-finops.md) : pas de réservation permanente, dont le coût atteindrait 1 519 € par mois pour la seule part critique ; pools Karpenter multi-familles Graviton et réservation demandée dès la déclaration de l'incident ; risque résiduel accepté et revu à chaque bascule réelle annuelle. |
-| PO-08 | Tenue du budget d'infrastructure de 15 000 € par mois | Ouvert, arbitrage attendu | Le socle S0 (décisions actées et leviers FinOps de DEC-28) s'établit à 15 739 € par mois, soit 4,9 % au-dessus du budget. Le scénario S1 recommandé dans [04](04-securite-mitre-finops.md), §5.6, le ramène à 14 332 € : provisionnement de `pg-messages` à 75 % d'occupation (A1), redimensionnement vertical du pilot light à la bascule (A2), rétention serveur ramenée de 30 à 21 jours (P1, révision de H-09 et de PO-01). Alternative : révision du budget. |
+| PO-08 | Tenue du budget d'infrastructure de 15 000 € par mois | Ouvert, décision d'architecture attendue sur O-HIST | Le socle S0 s'établit à 15 739 € par mois (+4,9 %) et reste à 15 675 € avec A1 révisé (§5.5 et §5.6 de [04](04-securite-mitre-finops.md)). Arbitrages du prompt 5 : A1 accepté sous validation des performances ; A2 accepté sous condition suspensive d'un exercice de reprise régionale démontré ; P1 refusé provisoirement (PO-01) ; scénario S1 du prompt 4 retiré. Le scénario S2 (§5.8) tient le budget à 13 576 € par mois (13 951 € si l'exercice d'A2 échoue) en réduisant le coût de conservation plutôt que la durée (§5.7) : index de déduplication limité aux partitions récentes (O-IDX), stockage hiérarchisé de Kafka (O-KTS), stockage historique sur S3 au-delà de 7 jours (O-HIST). O-HIST modifie DEC-17 et DEC-22 et suppose une exemption de NFR-PERF-05 pour les curseurs de plus de 7 jours. Sans O-HIST, la marge tombe à 0,9 % (S2a, 14 865 €). Coût complet avec le support AWS Business : 14 803 € pour S2, suivi par NFR-COST-02 (§5.10). Alternative : révision du budget. |

@@ -2,7 +2,7 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Livré (prompt 2), révisé (prompt 4 : autorisation par objet de la synchronisation, présence de `device_id`) |
+| Statut | Livré (prompt 2), révisé (prompt 4 : autorisation par objet de la synchronisation, présence de `device_id` ; prompt 5 : établissement de la connexion temps réel, rétention des pièces jointes, FMEA) |
 | Référentiel | [CLAUDE.md](../CLAUDE.md) |
 | Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [02 — Architectures couplées](02-architectures-couplees.md), [ADR-001](../adr/001-uuidv7-et-idempotence.md) |
 | Identifiants introduits | `DEC-16` à `DEC-22`, `FM-xx` (modes de défaillance) |
@@ -114,7 +114,7 @@ erDiagram
 | `CONVERSATION`, `MEMBERSHIP` | BC-02 | `pg-core.conversation` | De l'ordre de 50 000 000 appartenances, pour 50 conversations par utilisateur (paramètre de dimensionnement) | Durée de vie de la conversation |
 | `MLS_GROUP`, `KEY_PACKAGE` | BC-05 | `pg-core.mls` | Un groupe par conversation ; quelques KeyPackages d'avance par terminal | KeyPackages jusqu'à consommation ou expiration |
 | `MESSAGE` | BC-03 | `pg-messages.messaging` | 72 000 000 par jour (H-07), 3,24 To par membre (H-10) | 30 jours (H-09) |
-| `ATTACHMENT` | BC-06 | `pg-core.attachments` | 720 000 par jour (H-17) | Celle du message qui la référence ; 24 h si orpheline |
+| `ATTACHMENT` | BC-06 | `pg-core.attachments` | 720 000 par jour (H-17) | 30 jours (H-25), politique propre, indépendante de la rétention des messages ; 24 h si orpheline |
 | `DELIVERY_POINTER` | BC-04 | `pg-messages.sync` | Terminaux × conversations, de l'ordre de 75 000 000 lignes | Durée de l'appartenance |
 | `READ_POINTER` | BC-04 | `pg-messages.sync` | Utilisateurs × conversations, de l'ordre de 50 000 000 lignes | Durée de l'appartenance |
 
@@ -265,7 +265,7 @@ Décision : `msg` et `read_pointers` ont chacun 48 partitions, et ce nombre n'es
 
 | Axe | Justification |
 | --- | --- |
-| Latence | La capacité installée de 7 500 msg/s (H-06), rapportée à un débit de 250 msg/s par partition et par consommateur Node.js (paramètre à mesurer en phase 2), exige 30 partitions. 48 laisse 60 % de marge, se divise par 1, 2, 3, 4, 6, 8, 12, 16 et 24 pour répartir uniformément les réplicas KEDA, et absorbe les 22 500 enregistrements/s de `read_pointers` (20 000 remises et 2 500 lectures par seconde, H-16), plus légers à traiter. |
+| Latence | La capacité installée de 7 500 msg/s (H-06), rapportée à un débit de 250 msg/s par partition et par consommateur Node.js (paramètre à mesurer en phase 2), exige 30 partitions. 48 laisse 60 % de marge, se divise par 1, 2, 3, 4, 6, 8, 12, 16 et 24 pour répartir uniformément les réplicas KEDA, et absorbe les 22 500 enregistrements/s de `read_pointers` (20 000 remises par seconde, H-14, et 2 500 avancées de pointeur de lecture par seconde, tableau 2.1 de [01](01-cadrage-et-nfr.md)), plus légers à traiter. |
 | Sécurité | Sans objet. |
 | FinOps | 96 partitions, répliquées 3 fois, restent très en deçà des limites d'un cluster de 3 brokers. |
 | Complexité d'implémentation | Augmenter le nombre de partitions modifierait l'affectation des conversations aux partitions et romprait l'ordre par conversation : le nombre est donc dimensionné une fois pour toutes. Au-delà de la marge, un nouveau topic serait créé avec migration planifiée. |
@@ -481,7 +481,12 @@ sequenceDiagram
         SE->>ENV: rafraîchissement du jeton avec preuve DPoP
         ENV-->>SE: nouveau jeton d'accès lié au terminal
     end
-    SE->>CEN: connexion WebSocket avec demande de reprise
+    SE->>ENV: POST /v1/realtime/tokens avec preuve DPoP
+    ENV->>SYN: requête autorisée
+    SYN-->>SE: jeton de connexion à usage unique, 300 s
+    SE->>CEN: connexion WebSocket, jeton dans les données de connexion, demande de reprise
+    CEN->>SYN: proxy de connexion : signature, statut du terminal, versions, jti
+    SYN-->>CEN: utilisateur, échéance de 300 s, canaux conversation:{conversation_id} souscrits côté serveur
     alt Reprise possible dans l'historique de 120 s
         CEN-->>SE: publications manquées
     else Reprise impossible
@@ -617,7 +622,7 @@ Décision : un message qui référence une pièce jointe n'est accepté qu'une f
 | FM-01 | Bascule du primaire d'un shard Redis | Événement ElastiCache ; erreurs et délais clients au-delà de 20 ms | Clés des dernières secondes perdues ; diffusion Centrifugo interrompue quelques secondes | Modes dégradés par usage (§6.3.3 de [02](02-architectures-couplees.md)) : envoi sans voie rapide, appartenance lue auprès de `conversation-api`, seaux locaux de limitation par pod Envoy (DEC-24) ; retour automatique à la fin de la bascule | 4 | 4 | 2 | 32 |
 | FM-02 | Indisponibilité totale de Redis | Sondes de santé ; taux d'erreur Redis à 100 % | Centrifugo sans moteur ; plus de voie rapide d'idempotence ni de limitation globale | Mêmes modes dégradés ; plafond par utilisateur approché au nombre de pods Envoy près, admission bornée par N3 ; terminaux en long-polling (FM-04) ; déduplication assurée par `messaging-writer` et par le client (DEC-18) | 6 | 2 | 2 | 24 |
 | FM-03 | Perte d'un nœud Centrifugo | Sondes Kubernetes ; chute du nombre de connexions | Reconnexion d'environ 25 000 terminaux | Reconnexion avec gigue sur les autres nœuds, au plus 5 000 connexions/s ; reprise par l'historique de 120 s, sinon `GET /v1/sync` | 3 | 4 | 2 | 24 |
-| FM-04 | Indisponibilité totale de Centrifugo | Échec de 2 tentatives WebSocket de 5 s côté terminal ; sondes synthétiques | Plus de temps réel par WebSocket | Long-polling `GET /v1/sync?wait_seconds=25`, soit 5 s de marge sous le maximum de 30 s ; `sync-api` répond dès qu'un message est consommé (DEC-22). Charge : 150 000 / 25 s = 6 000 requêtes/s au repos, jusqu'à 26 000 requêtes/s avec les 20 000 remises/s de H-14 ; retour au WebSocket par sonde périodique | 5 | 2 | 2 | 20 |
+| FM-04 | Indisponibilité totale de Centrifugo | Échec de 2 tentatives WebSocket de 5 s côté terminal ; sondes synthétiques | Plus de temps réel par WebSocket | Long-polling `GET /v1/sync?wait_seconds=25`, soit 5 s de marge sous le maximum de 30 s ; `sync-api` répond dès qu'un message est consommé (DEC-22). Charge de synchronisation : 150 000 / 25 s = 6 000 requêtes/s au repos, jusqu'à 26 000 requêtes/s au pic, chaque remise (20 000/s, H-14) terminant une attente. Charge totale de l'edge jusqu'à 44 000 requêtes/s (21 000 de H-16, moins 2 500 synchronisations et 500 jetons temps réel sans objet, plus 26 000), soit 2,1 fois H-16 : extension de l'edge par Karpenter, délestage en protection du chemin d'écriture ; capacité vérifiée par un test de charge dédié. Retour au WebSocket par sonde périodique | 5 | 2 | 2 | 20 |
 | FM-05 | Lag Kafka supérieur à 10 000 messages | Lag par groupe de consommateurs, exporté vers KEDA et vers le contrôleur de délestage | Latence de bout en bout au-delà du budget ; filigrane retardé | KEDA dès 5 000 messages ; N1 à 10 000, N2 à 50 000, N3 à 200 000 (§4.4 de [02](02-architectures-couplees.md)) ; sortie avec hystérésis à 50 % de chaque seuil pendant 60 s | 5 | 4 | 2 | 40 |
 | FM-06 | Perte d'un broker Kafka | `UnderReplicatedPartitions`, sondes Strimzi | Élection de leaders ; nouvelles tentatives des producteurs | Élection KRaft, producteur idempotent ; RPO 0 ; retour nominal < 10 s (S-04) | 4 | 3 | 2 | 24 |
 | FM-07 | Kafka sous `min.insync.replicas` (perte de 2 brokers) | `UnderMinIsrPartitionCount` > 0 | Envoi impossible sur les partitions concernées | `POST /v1/messages` répond 503 avec `Retry-After` ; les messages restent dans les files d'émission des terminaux, sans perte ; reprise automatique au retour d'un broker | 8 | 1 | 2 | 16 |
@@ -627,5 +632,6 @@ Décision : un message qui référence une pièce jointe n'est accepté qu'une f
 | FM-11 | Filigrane de stabilité figé | Âge du filigrane > 30 s (deux fois Δ) | Le curseur des terminaux n'avance plus ; les messages restent livrés comme provisoires | Redémarrage de l'instance `messaging-writer` en cause, réaffectation de ses partitions ; aucun effet sur l'envoi | 4 | 2 | 3 | 24 |
 | FM-12 | Indisponibilité de S3 | Erreurs sur les PUT et GET côté terminal ; métriques d'erreur S3 ; notifications de création absentes | Plus de nouvelle pièce jointe ni de téléchargement ; les messages texte ne sont pas affectés | Le terminal met la pièce jointe en file dans IndexedDB (état à téléverser) et réessaie avec gigue ; le message qui la référence reste dans l'outbox jusqu'au téléversement (DEC-21) ; les copies déjà en cache restent lisibles | 4 | 2 | 3 | 24 |
 | FM-13 | Perte du VPN WireGuard ou du Bastion | Sondes de santé des passerelles et du Bastion ; connexion synthétique d'exploitation toutes les 5 min | Aucun impact sur le plan Public ; plus d'accès humain d'exploitation | Seconde passerelle WireGuard active dans une autre AZ ; reconstruction du Bastion depuis l'image durcie en ≤ 15 min (S-09). Les mécanismes autonomes (Patroni, KEDA, Falco, délestage) continuent sans intervention | 3 | 2 | 2 | 12 |
+| FM-14 | Indisponibilité du contrôle d'établissement temps réel (proxys de `sync-api`) | Taux d'erreur des proxys mesuré par Centrifugo ; sondes de connexion synthétiques | Nouvelles connexions WebSocket refusées ; connexions établies maintenues, leur rafraîchissement étant réessayé | Les terminaux qui ne peuvent pas se connecter passent en long-polling (FM-04) ; la révocation reste assurée par l'API serveur de Centrifugo (DEC-23) ; retour automatique au rétablissement | 4 | 2 | 2 | 16 |
 
 Aucun mode de défaillance n'atteint le seuil de 100. FM-05 se situe dans la zone de surveillance renforcée : sa cotation d'occurrence sera confirmée par les tests de charge à 5 000 msg/s et par la mesure du débit réel des consommateurs (paramètre de DEC-19). FM-13 est coté pour une panne isolée : survenant pendant un incident sur le plan Public, sa gravité monterait à 7, soit une criticité de 28, ce qui justifie la seconde passerelle active et la reconstruction automatisée du Bastion.

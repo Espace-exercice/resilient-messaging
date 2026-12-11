@@ -125,3 +125,93 @@ Complète la spécification par l'analyse de sécurité défensive, le modèle F
    - un modèle FinOps chiffré pour 1 000 000 MAU et 150 000 connexions WebSocket simultanées : tableau de ventilation mensuelle par poste (compute ARM64/Graviton, Kafka, PostgreSQL, Redis, S3 et egress, observabilité), hypothèses de prix explicites et datées, et démonstration arithmétique que le total reste strictement inférieur à 15 000 € par mois (soit < 0,015 € / MAU / mois) grâce aux instances ARM64, à l'autoscaling KEDA sur le lag Kafka, à la persistance PostgreSQL par lots et au déchargement des médias par URL pré-signées S3.
 
 2. Rédige trois ADR dans `adr/` : `001-uuidv7-et-idempotence.md`, `002-centrifugo-vs-custom-ws.md` et `003-segregation-vpn-wireguard-bastion-suricata.md`. Chaque ADR suit la structure Statut, Contexte, Options considérées, Décision, Conséquences, et compare les options selon les 4 axes de `CLAUDE.md` (Latence, Sécurité, FinOps, Complexité d'implémentation). Les ADR formalisent des décisions déjà prises dans `docs/` : ils ne les contredisent pas et y sont référencés en retour.
+
+## Prompt 5 — Arbitrages Sécurité & FinOps, Retour sur correctifs et Revue d'architecture croisée
+### Prompt 5a — Retour sur arbitrages précédents : jetons temps réel et rate limiting
+Concernant les corrections que tu as apporté sur les livrables antérieurs :
+- Jetons temps réel (DEC-23) :
+J'accepte les paramètres que tu proposes, mais j'ajoute une condition importante : la révocation d'une connexion ne signifie pas nécessairement la révocation du JWT qui a permis de l'ouvrir. Dans le cas ou l'API Centrifugo ne permet pas l'invalidation, il faudra prévoir un mécanisme complémentaire de révocation ou de versionnement des jetons. On doit pouvoir couvrir les 2 scénarios suivant :
+	- Déconnecter immédiatement une connexion déjà établie ;
+	- Empécher la réutilisation d'un ancien jeton pour ouvrir une nouvelle connexion.
+
+Je valide les 300 secondes uniquement si les deux scénarios sont couverts.
+
+- Limitation de débit (DEC-24) :
+Je valide les niveaux de quotas proposés, ainsi que le compteur partagé. J'ajoute juste 3 critères d'acceptation :
+	- Atomicité des incréments et contrôle de seuil ;
+	- Résistance à la perte d'une instance Redis ou d'une AZ ;
+	- Définition explicite du comportement en cas d'indisponibilité du système de 	comptage.
+
+Sur le dernier point, je recommande un comportement différencié :
+	- Opérations sensibles : refus si le contrôle de quota ne peut pas être effectué ;
+	- Opérations non critiques : politique de dégradation explicitement définie.
+
+Il faut également ajouter le test des limites sous charge : le rate limiting ne doit pas être un goulet d'étranglement.
+
+### Prompt 5b — Arbitrages Sécurité, FinOps et ADR
+Concernant les 3 leviers que tu proposes, voici les conditions que j'impose en plus :
+- A1 Accepté sous validation des performances :
+65% laisse une marge relativement confortable, mais 75% reste raisonnable dans le cas où les tests démontrent que les performances restent conformes. A savoir :
+	- Latence P95/P99 conforme ;
+	- Pas de dégradation en écriture ;
+	- Surveillance de l'autovacuum et du bloat ;
+	- Capacité de croissance et rééquilibrage ;
+	- Alertes avant saturation.
+Dans le cas où on utiliserait 75% comme seuil nominal, il faudrait un mécanisme d'alerte anticipé à 70%.
+
+- A2 Accepté sous condition suspensive :
+A valider si le RTO et le RPO régional est démontré. Il faudra que le test ne couvre pas seulement la bascule mais également :
+	- La monté en capacité EKS ;
+	- La disponibilité PostgreSQL et Kafka :
+	- La restauration des dépendance ;
+	- Le réacheminement du trafic ;
+	- La capacité effective à absorber la charge nominale.
+En cas d'échec on reviendra au dimensionnement précédent. Les objectifs de résilience prime sur le budget.
+
+- P1 A arbitrer avec le produit - Refuser provisoirement :
+21 jours au lieu de 30 jours est une décision qui demande validation explicite du responsable produit. En l'absence de cette validation on conservera donc 30 jours. En cas de validation ultérieur il faudra alors vérifier que :
+	- Les obligations légales et contractuelles sont compatibles ;
+ 	- L'information des utilisateurs est claire à ce sujet ;
+	- Les pièces jointes, sauvegarde et journaux d'audit conservent leurs politiques 	propres.
+Propose 3 chiffrages comparatifs :
+	- P1-A : rétention à 21 jours ;
+	- P1-B : rétention à 30 jours ;
+	- P1-C : rétention à 45 jours.
+Propose également à titre comparatif ce qui pourrait être mis en place pour optimiser le coût de conservation plutot que la durée. Je pense notamment à : 
+	- La distinction entre stockage actif, stockage historique et stockage des pièces 	jointes ;
+	- La compression et l'optimisation des index PostgreSQL ;
+	- La mise en place d'une politique de tiering pour les données compatibles avec 	l'utilisation de stockage moins coûteux.
+Sur la dernière proposition il faut bien entendu faire attention à ce que le tiering n'introduise pas de latence incompatible avec la synchronisation ou la consultation des conversations disponibles.
+
+- Concernant le Support AWS Business :
+Pour que le budget soit opérationnel est complet il faut également prévoir le support nécessaire à l'exploitation de la plateforme. A ce titre sépare bien ce qui relève de l'infrastructure et du coût complet de l'exploitation 
+
+### Prompt 5c — Retour et arbitrages sur correction des livrables antérieurs
+Concernant les corrections que tu as apporté sur les livrables antérieur :
+- Signature des ketons et KMS :
+Je valide, il faudra cependant penser à préciser :
+	- La rotation des clés ;
+	- La gestion du `kid` ;
+	- La coexistence temporaire des anciennes et nouvelles clés ;
+	- La révocation ;
+	- La synchronisation des clés entre régions.
+
+- H-16 porté à 21 000 req/s :
+Je valide cette révision. Il faudra donc vérifier que les chiffres recalculés dans DEC-03 et NFR-OBS-02 utilisent bien cette nouvelle hypothèse partout.
+
+- Flux ajoutés F-36, F-37 et FX-06 :
+Je valide l'objectif que tu proposes à condition que le délai de 5s soit le délai mesuré entre l'événement de révocation et l'impossibilité effective d'utiliser le tunnel. Je valide également le principe posé par FX-06.
+
+Concernant le reste à corriger :
+Je demande une correction sur cette incohérence. On va conserver la logique de calcul de H-10 et recalculer les éventuelles valeurs dépendantes ou références croisées.
+
+### Prompt 5d — Revue d'architecture croisée
+
+Effectue une revue d'architecture complète et croisée de l'ensemble du dépôt (`README.md`, `docs/*.md`, `adr/*.md`, `api/openapi.yaml`, `api/asyncapi.yaml`, `PLAN.md`), avec `CLAUDE.md` comme référentiel. Ne modifie ni `PROMPT.md` ni `CLAUDE.md` : si un écart avec `CLAUDE.md` te paraît justifié, signale-le au lieu de le corriger. Vérifie et corrige :
+
+1. L'alignement exact des noms de routes HTTP, des en-têtes (`Idempotency-Key`), des paramètres et des champs (`since_msg_id`, `client_msg_id`, `last_read_msg_id`, `last_delivered_msg_id`, `wait_seconds`), des formats UUIDv7 et des noms de canaux et de topics (`personal:#{user_id}`, `conversation:{conversation_id}`, `msg`, `read_pointers`) entre les diagrammes Mermaid de `docs/03-donnees-et-flux.md`, le texte de la spécification et les contrats `api/`.
+2. La cohérence des valeurs chiffrées (SLO, RPO et RTO, MAU, budget FinOps, taille maximale des groupes, seuils de délestage) entre `CLAUDE.md`, `docs/`, `adr/` et `PLAN.md`.
+3. La validité de tous les liens Markdown relatifs (vers `docs/`, `adr/`, `api/`, `PLAN.md` et `PROMPT.md`) et la mise à jour de la cartographie et des statuts dans `README.md` ; la validité de chaque diagramme Mermaid avec le parseur officiel et des contrats avec Redocly CLI et `@asyncapi/parser` ; la présence des 4 axes d'arbitrage (Latence / Sécurité / FinOps / Complexité) sur chaque décision `DEC-xx` et chaque ADR.
+4. L'absence totale de code d'implémentation applicative ou d'infrastructure (`.ts`, `.js`, `.go`, `.sql`, `.tf`, `.hcl`), conformément au périmètre de l'exercice.
+
+Termine par un rapport de revue listant les corrections appliquées et les écarts signalés.

@@ -14,7 +14,7 @@ Ce fichier est le référentiel du dépôt. Il prévaut sur tout autre document 
 
 | Chemin | Contenu | Prompt |
 | --- | --- | --- |
-| `README.md` | Point d'entrée exécutif : vision, démarche, synthèse de l'architecture, objectifs chiffrés, socle normatif, cartographie du dépôt | 1, mis à jour en 6 |
+| `README.md` | Point d'entrée exécutif : vision, démarche, synthèse de l'architecture, objectifs chiffrés, socle normatif, cartographie du dépôt | 1, mis à jour en 5 |
 | `docs/01-cadrage-et-nfr.md` | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 |
 | `docs/02-architectures-couplees.md` | Vue d'ensemble, 4 plans couplés, plans d'accès Public BYOD et Privé / Exploitation, flux réseau | 1 |
 | `docs/03-donnees-et-flux.md` | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 |
@@ -24,7 +24,7 @@ Ce fichier est le référentiel du dépôt. Il prévaut sur tout autre document 
 | `adr/001-uuidv7-et-idempotence.md` | ADR identifiants et idempotence | 4 |
 | `adr/002-centrifugo-vs-custom-ws.md` | ADR passerelle WebSocket | 4 |
 | `adr/003-segregation-vpn-wireguard-bastion-suricata.md` | ADR accès d'exploitation | 4 |
-| `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases | 5 |
+| `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases | 6 |
 | `PROMPT.md` | Journal des prompts, tenu manuellement par l'auteur | — |
 
 Règles :

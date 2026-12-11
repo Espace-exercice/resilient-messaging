@@ -101,10 +101,11 @@ channels:
     title: Canal de conversation
     summary: Nouveaux messages et statuts d'une conversation.
     description: |
-      Souscription soumise à un jeton de 300 s émis après contrôle
-      d'appartenance, renouvelé sur la connexion établie. Le retrait d'un
-      membre entraîne son désabonnement par l'API serveur de Centrifugo,
-      sans attendre l'expiration du jeton. L'historique du canal est conservé 120 s et
+      Souscription accordée par `sync-api` après contrôle d'appartenance :
+      côté serveur à l'établissement de la connexion, ou par l'API serveur
+      lorsqu'un membre rejoint la conversation ; un jeton de souscription
+      n'est utilisé qu'en repli. Le retrait d'un membre entraîne son
+      désabonnement par l'API serveur de Centrifugo. L'historique du canal est conservé 120 s et
       borné à 100 publications, pour la reprise après une coupure brève.
     servers:
       - $ref: '#/servers/centrifugo'
@@ -296,28 +297,29 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: |
-        Jeton de connexion Centrifugo, transmis dans la commande `connect`
-        du protocole client, et jetons de souscription aux canaux
-        `conversation:{conversation_id}`, transmis dans la commande
-        `subscribe`. Émis par `POST /v1/realtime/tokens` après vérification
-        du jeton d'accès lié par DPoP ; signés en ECDSA P-256 par
-        `sync-api` ; non liés par DPoP.
+        Jeton de connexion Centrifugo, transmis dans les données de la
+        commande `connect` du protocole client, et jetons de souscription de
+        repli aux canaux `conversation:{conversation_id}`, transmis dans les
+        données de la commande `subscribe`. Émis par
+        `POST /v1/realtime/tokens` après vérification du jeton d'accès lié
+        par DPoP ; signés en ECDSA P-256 par `sync-api` ; non liés par DPoP.
 
-        Centrifugo ne vérifie ces jetons qu'à l'établissement de la
-        connexion ou de la souscription, alors qu'une connexion dure
-        souvent plusieurs heures :
+        Centrifugo ne détient aucune clé et ne vérifie aucun jeton : il
+        soumet chaque établissement à `sync-api` par ses proxys de
+        connexion et de souscription.
 
-        - Durée de vie : 300 s, revendication `exp` obligatoire.
-        - Renouvellement : Centrifugo demande un nouveau jeton avant `exp`
-          (rafraîchissement de la connexion et de chaque souscription) et
-          ferme la connexion ou la souscription à défaut. Le terminal
-          renouvelle 60 s avant l'échéance, en un seul appel à
-          `POST /v1/realtime/tokens`.
+        - Durée de vie : 300 s, revendications `exp` et `jti` obligatoires ;
+          usage unique, l'identifiant `jti` étant consommé au premier usage.
+        - Versions : les revendications `dver` et `uver` portent les
+          versions de jetons du terminal et de l'utilisateur ; un jeton émis
+          avant une révocation est refusé, sans attendre son expiration.
+        - Connexion établie : revalidée toutes les 300 s par le proxy de
+          rafraîchissement, sans nouveau jeton.
         - Révocation : désabonnement par l'API serveur lors du retrait d'un
           membre ; déconnexion sans reconnexion automatique lors de la
-          révocation d'un terminal ou d'un compte. Ces appels sont
-          réessayés depuis une file persistante ; à défaut, le refus du
-          renouvellement borne la révocation à 300 s.
+          révocation d'un terminal ou d'un compte, en 1 s au p99. Ces appels
+          sont réessayés depuis une file persistante ; à défaut, la
+          revalidation périodique borne la révocation à 300 s.
 
         Référence : DEC-23, `docs/02-architectures-couplees.md`, §6.2.
     spiffeMtls:

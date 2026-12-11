@@ -4,7 +4,7 @@ Ce dépôt contient la spécification d'architecture d'une plateforme de message
 
 | Attribut | Valeur |
 | --- | --- |
-| Avancement | Prompts 1 à 4 livrés : cadrage, exigences non fonctionnelles, architectures couplées, arbitrages de résilience, modèle de données, cinématiques critiques, contrats d'interface, sécurité défensive, modèle FinOps et ADR. Le budget d'infrastructure est tenu sous condition de l'arbitrage PO-08 (§4) |
+| Avancement | Prompts 1 à 5 livrés : cadrage, exigences non fonctionnelles, architectures couplées, arbitrages de résilience, modèle de données, cinématiques critiques, contrats d'interface, sécurité défensive, modèle FinOps et ADR, puis révision transverse du prompt 5 (révocation des jetons temps réel, résilience de la limitation de débit, arbitrages budgétaires). Le plan de réalisation (`PLAN.md`) est attendu au prompt 6. Le budget d'infrastructure n'est tenu que dans le scénario S2, sous les conditions de PO-08 (§4) |
 | Référentiel | [CLAUDE.md](CLAUDE.md), qui prévaut sur tout autre document en cas de divergence |
 | Langue | Français ; termes techniques consacrés en anglais |
 
@@ -35,8 +35,8 @@ Trois partis pris structurent la réponse :
 | 2 | `docs/03-donnees-et-flux.md` ; révision de `CLAUDE.md`, `docs/01` et `docs/02` | Arbitrages de résilience, modèle de données, partitionnement, Sync Engine, séquences critiques, FMEA |
 | 3 | `api/openapi.yaml`, `api/asyncapi.yaml` | Contrats REST et événementiels |
 | 4 | `docs/04-securite-mitre-finops.md`, `adr/001` à `adr/003` ; révision de `CLAUDE.md`, `docs/01` à `docs/03` et des contrats | Jetons temps réel, limitation de débit, confidentialité des pointeurs, défense en profondeur, couverture MITRE ATT&CK, modèle FinOps, décisions formalisées |
-| 5 | `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases |
-| 6 | `README.md` | Mise à jour finale du point d'entrée |
+| 5 | Mise à jour de `README.md` ; révision de `docs/01` à `docs/04`, des ADR et des contrats | Révocation des jetons temps réel, résilience de la limitation de débit, arbitrages budgétaires, cycle de vie des clés de signature, revue d'architecture croisée |
+| 6 | `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases |
 
 ### 2.3 Definition of Done d'un livrable de spécification
 
@@ -90,7 +90,7 @@ flowchart LR
 1. Le terminal inscrit le message dans sa file locale avec un `client_msg_id`, puis appelle `POST /v1/messages` avec l'en-tête `Idempotency-Key`.
 2. Envoy applique le WAF et la limitation de débit, OPA vérifie le jeton et la preuve DPoP, `messaging-api` contrôle l'appartenance et attribue un `msg_id` UUIDv7.
 3. Le message est écrit dans le topic `msg` (`acks=all`, `min.insync.replicas=2`), puis acquitté au terminal.
-4. `fanout-worker` publie `NewMessage` sur `conversation:{conversation_id}` ; `messaging-writer` persiste par lots dans PostgreSQL.
+4. `fanout-worker` publie `NewMessage` sur `conversation:{conversation_id}` ; `messaging-writer` persiste par lots dans PostgreSQL. Les terminaux connectés reçoivent l'événement par WebSocket, sur une connexion ouverte avec un jeton temps réel de 300 s à usage unique, contrôlée par `sync-api` à l'établissement puis toutes les 300 s, et fermée activement en cas de révocation (DEC-23) ; à défaut, par long-polling `GET /v1/sync`.
 5. Les terminaux destinataires accusent la remise par `POST /v1/delivery-acks` et la lecture par `PUT /v1/conversations/{conversation_id}/read-pointer` ; seuls des pointeurs High-Water Mark monotones sont stockés.
 
 Les décisions structurantes sont indexées au §10 de [02 — Architectures couplées](docs/02-architectures-couplees.md). Trois d'entre elles sont formalisées par des ADR : identifiants et idempotence ([ADR-001](adr/001-uuidv7-et-idempotence.md)), passerelle WebSocket ([ADR-002](adr/002-centrifugo-vs-custom-ws.md)), accès d'exploitation ([ADR-003](adr/003-segregation-vpn-wireguard-bastion-suricata.md)).
@@ -115,7 +115,7 @@ Les décisions structurantes sont indexées au §10 de [02 — Architectures cou
 
 Les exigences sont définies dans [01 — Cadrage et NFR](docs/01-cadrage-et-nfr.md).
 
-Tenue du budget : le modèle FinOps de [04 — Sécurité, MITRE ATT&CK et FinOps](docs/04-securite-mitre-finops.md) (§5) chiffre le socle S0, qui applique les décisions actées et les leviers d'optimisation (Graviton, KEDA, engagements, persistance par lots, URL pré-signées), à 15 739 € par mois, soit 4,9 % au-dessus du budget. Le scénario S1 le ramène à 14 332 € (0,0143 € / MAU / mois) au prix de trois arbitrages, dont la réduction de la rétention serveur de 30 à 21 jours ; sa marge de 4,5 % reste sensible au taux de change et au trafic. La décision est ouverte (PO-08).
+Tenue du budget : le modèle FinOps de [04 — Sécurité, MITRE ATT&CK et FinOps](docs/04-securite-mitre-finops.md) (§5) chiffre le socle S0, qui applique les décisions actées et les leviers d'optimisation (Graviton, KEDA, engagements, persistance par lots, URL pré-signées), à 15 739 € par mois, soit 4,9 % au-dessus du budget. La rétention serveur de 30 jours est maintenue. Le scénario S2 tient le budget à 13 576 € par mois (0,0136 € / MAU / mois) en réduisant le coût de conservation plutôt que sa durée ; il dépend de la levée de la condition suspensive du pilot light réduit et d'une décision d'architecture sur le stockage historique des messages au-delà de 7 jours (PO-08). Le coût complet d'exploitation, support AWS Business compris, s'établit à 14 803 € par mois dans ce scénario ; il est suivi séparément du budget d'infrastructure (NFR-COST-02).
 
 ## 5. Socle normatif
 
@@ -140,18 +140,18 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 
 | Chemin | Contenu | Prompt | Statut |
 | --- | --- | --- | --- |
-| [CLAUDE.md](CLAUDE.md) | Référentiel de gouvernance de la spécification | — | Livré, révisé aux prompts 2 (RPO par nature de donnée, principe d'arbitrage) et 4 (route des jetons temps réel) |
-| [README.md](README.md) | Point d'entrée exécutif | 1, mis à jour en 6 | Livré (version du prompt 1) |
-| [docs/01-cadrage-et-nfr.md](docs/01-cadrage-et-nfr.md) | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 | Livré, révisé aux prompts 2 et 4 |
-| [docs/02-architectures-couplees.md](docs/02-architectures-couplees.md) | Vue d'ensemble, 4 plans couplés, plans d'accès, flux réseau, haute disponibilité des données, reprise régionale | 1 | Livré, révisé aux prompts 2 et 4 |
-| [docs/03-donnees-et-flux.md](docs/03-donnees-et-flux.md) | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 | Livré, révisé au prompt 4 |
-| [api/openapi.yaml](api/openapi.yaml) | Contrat REST public, OpenAPI 3.1.0 | 3 | Livré, révisé au prompt 4 |
-| [api/asyncapi.yaml](api/asyncapi.yaml) | Contrat événementiel WebSocket et Kafka, AsyncAPI 3.0.0 | 3 | Livré, révisé au prompt 4 |
-| [docs/04-securite-mitre-finops.md](docs/04-securite-mitre-finops.md) | Défense en profondeur, couverture MITRE ATT&CK, arbitrages de sécurité, modèle FinOps | 4 | Livré |
+| [CLAUDE.md](CLAUDE.md) | Référentiel de gouvernance de la spécification | — | Livré, révisé aux prompts 2 (RPO par nature de donnée, principe d'arbitrage), 4 (route des jetons temps réel) et 5 (attribution de la mise à jour du README au prompt 5 et de `PLAN.md` au prompt 6) |
+| [README.md](README.md) | Point d'entrée exécutif | 1, mis à jour en 5 | Livré, révisé au prompt 4, mis à jour au prompt 5 |
+| [docs/01-cadrage-et-nfr.md](docs/01-cadrage-et-nfr.md) | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 | Livré, révisé aux prompts 2, 4 et 5 |
+| [docs/02-architectures-couplees.md](docs/02-architectures-couplees.md) | Vue d'ensemble, 4 plans couplés, plans d'accès, flux réseau, haute disponibilité des données, reprise régionale | 1 | Livré, révisé aux prompts 2, 4 et 5 |
+| [docs/03-donnees-et-flux.md](docs/03-donnees-et-flux.md) | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 | Livré, révisé aux prompts 4 et 5 |
+| [api/openapi.yaml](api/openapi.yaml) | Contrat REST public, OpenAPI 3.1.0 | 3 | Livré, révisé aux prompts 4 et 5 |
+| [api/asyncapi.yaml](api/asyncapi.yaml) | Contrat événementiel WebSocket et Kafka, AsyncAPI 3.0.0 | 3 | Livré, révisé aux prompts 4 et 5 |
+| [docs/04-securite-mitre-finops.md](docs/04-securite-mitre-finops.md) | Défense en profondeur, couverture MITRE ATT&CK, arbitrages de sécurité, modèle FinOps | 4 | Livré, révisé au prompt 5 |
 | [adr/001-uuidv7-et-idempotence.md](adr/001-uuidv7-et-idempotence.md) | ADR identifiants et idempotence | 4 | Livré |
-| [adr/002-centrifugo-vs-custom-ws.md](adr/002-centrifugo-vs-custom-ws.md) | ADR passerelle WebSocket | 4 | Livré |
-| [adr/003-segregation-vpn-wireguard-bastion-suricata.md](adr/003-segregation-vpn-wireguard-bastion-suricata.md) | ADR accès d'exploitation | 4 | Livré |
-| `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases | 5 | À venir |
+| [adr/002-centrifugo-vs-custom-ws.md](adr/002-centrifugo-vs-custom-ws.md) | ADR passerelle WebSocket | 4 | Livré, révisé au prompt 5 |
+| [adr/003-segregation-vpn-wireguard-bastion-suricata.md](adr/003-segregation-vpn-wireguard-bastion-suricata.md) | ADR accès d'exploitation | 4 | Livré, révisé au prompt 5 |
+| `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases | 6 | À venir |
 | [PROMPT.md](PROMPT.md) | Journal des prompts, tenu manuellement par l'auteur | — | Tenu par l'auteur |
 
 ## 7. Conventions d'identifiants
@@ -168,4 +168,4 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 | `F-xx`, `FX-xx` | Flux réseau autorisé, flux explicitement interdit | [02](docs/02-architectures-couplees.md) |
 | `PO-xx` | Point ouvert soumis à arbitrage | [01](docs/01-cadrage-et-nfr.md) |
 | `FM-xx` | Mode de défaillance de la matrice FMEA | [03](docs/03-donnees-et-flux.md) |
-| `S0`, `S1` ; `A1`, `A2`, `P1`, `P2` | Scénarios de coût ; leviers d'arbitrage budgétaire | [04](docs/04-securite-mitre-finops.md) |
+| `S0`, `S2`, `P1-A` à `P1-C` ; `A1`, `A2`, `P1`, `P2` ; `O-xxx` | Scénarios de coût ; leviers d'arbitrage budgétaire ; options de réduction du coût de conservation | [04](docs/04-securite-mitre-finops.md) |
