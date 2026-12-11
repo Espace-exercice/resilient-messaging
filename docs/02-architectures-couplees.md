@@ -7,7 +7,7 @@
 | Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [03 — Données et flux](03-donnees-et-flux.md) |
 | Identifiants introduits | `DEC-03` à `DEC-15`, `F-xx` (flux autorisés), `FX-xx` (flux interdits) |
 
-Ce document décrit l'assemblage des composants. Il s'appuie sur les hypothèses `H-xx` et les exigences `NFR-xxx-xx` de [01 — Cadrage et NFR](01-cadrage-et-nfr.md). Le modèle de données, le partitionnement et les séquences détaillées relèvent de [03 — Données et flux](03-donnees-et-flux.md) ; les contrats d'interface relèvent de `api/openapi.yaml` et `api/asyncapi.yaml` (prompt 3).
+Ce document décrit l'assemblage des composants. Il s'appuie sur les hypothèses `H-xx` et les exigences `NFR-xxx-xx` de [01 — Cadrage et NFR](01-cadrage-et-nfr.md). Le modèle de données, le partitionnement et les séquences détaillées relèvent de [03 — Données et flux](03-donnees-et-flux.md) ; les contrats d'interface relèvent de [api/openapi.yaml](../api/openapi.yaml) et [api/asyncapi.yaml](../api/asyncapi.yaml).
 
 ## 1. Clés de lecture
 
@@ -395,7 +395,7 @@ Tous les services sont écrits en Node.js/TypeScript, empaquetés en images ARM6
 | --- | --- | --- | --- | --- |
 | `messaging-api` | BC-03 | `POST /v1/messages` | Redis, Kafka (`msg`), `conversation-api`, `attachments-api` (messages avec pièces jointes), `mls-directory` (Commits) | Requêtes par seconde |
 | `messaging-writer` | BC-03 | Aucune (consommateur) | Kafka (`msg`), PostgreSQL | Lag du groupe de consommateurs |
-| `sync-api` | BC-04 | `GET /v1/sync`, `POST /v1/delivery-acks`, `PUT /v1/conversations/{conversation_id}/read-pointer`, émission des jetons de souscription Centrifugo | PostgreSQL (réplicas), Redis, Kafka (`read_pointers` en production, `msg` pour le réveil du long-polling) | Requêtes par seconde et requêtes de long-polling en attente |
+| `sync-api` | BC-04 | `GET /v1/sync`, `POST /v1/delivery-acks`, `PUT /v1/conversations/{conversation_id}/read-pointer`, `POST /v1/realtime/tokens` (émission des jetons de connexion et de souscription Centrifugo) | PostgreSQL (réplicas), Redis, Kafka (`read_pointers` en production, `msg` pour le réveil du long-polling) | Requêtes par seconde et requêtes de long-polling en attente |
 | `fanout-worker` | BC-04 | Aucune (consommateur) | Kafka (`msg`, `read_pointers`), Centrifugo, PostgreSQL (pointeurs) | Lag du groupe de consommateurs |
 | `conversation-api` | BC-02 | API de gestion des conversations et des membres ; API interne d'appartenance | PostgreSQL, Redis | Requêtes par seconde |
 | `mls-directory` | BC-05 | Publication et retrait de KeyPackages | PostgreSQL | Requêtes par seconde |

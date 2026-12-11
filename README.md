@@ -4,7 +4,7 @@ Ce dépôt contient la spécification d'architecture d'une plateforme de message
 
 | Attribut | Valeur |
 | --- | --- |
-| Avancement | Prompts 1 et 2 livrés : cadrage, exigences non fonctionnelles, architectures couplées, arbitrages de résilience, modèle de données et cinématiques critiques |
+| Avancement | Prompts 1 à 3 livrés : cadrage, exigences non fonctionnelles, architectures couplées, arbitrages de résilience, modèle de données, cinématiques critiques et contrats d'interface |
 | Référentiel | [CLAUDE.md](CLAUDE.md), qui prévaut sur tout autre document en cas de divergence |
 | Langue | Français ; termes techniques consacrés en anglais |
 
@@ -23,7 +23,7 @@ Trois partis pris structurent la réponse :
 ### 2.1 Principes
 
 - La spécification est la source de vérité : le code est dérivé des contrats et des exigences, jamais l'inverse. Un écart constaté en implémentation se corrige d'abord dans la spécification.
-- Les contrats formels précèdent le code : `api/openapi.yaml` (OpenAPI 3.1.0) et `api/asyncapi.yaml` (AsyncAPI 3.0.0) font foi pour les interfaces, les erreurs et les limites.
+- Les contrats formels précèdent le code : [api/openapi.yaml](api/openapi.yaml) (OpenAPI 3.1.0) et [api/asyncapi.yaml](api/asyncapi.yaml) (AsyncAPI 3.0.0) font foi pour les interfaces, les erreurs et les limites.
 - Chaque élément est identifié et traçable : une tâche d'implémentation cite les exigences (`NFR-xxx-xx`) qu'elle satisfait et les décisions (`DEC-xx`, `ADR-00x`) qu'elle applique.
 - Les valeurs et les noms sont uniques : routes, champs, canaux, topics et objectifs chiffrés sont ceux de [CLAUDE.md](CLAUDE.md) ; toute valeur nouvelle est dérivée et son calcul est écrit à côté.
 
@@ -142,8 +142,8 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 | [docs/01-cadrage-et-nfr.md](docs/01-cadrage-et-nfr.md) | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 | Livré, révisé au prompt 2 |
 | [docs/02-architectures-couplees.md](docs/02-architectures-couplees.md) | Vue d'ensemble, 4 plans couplés, plans d'accès, flux réseau, haute disponibilité des données, reprise régionale | 1 | Livré, révisé au prompt 2 |
 | [docs/03-donnees-et-flux.md](docs/03-donnees-et-flux.md) | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 | Livré |
-| `api/openapi.yaml` | Contrat REST public, OpenAPI 3.1.0 | 3 | À venir |
-| `api/asyncapi.yaml` | Contrat événementiel WebSocket et Kafka, AsyncAPI 3.0.0 | 3 | À venir |
+| [api/openapi.yaml](api/openapi.yaml) | Contrat REST public, OpenAPI 3.1.0 | 3 | Livré |
+| [api/asyncapi.yaml](api/asyncapi.yaml) | Contrat événementiel WebSocket et Kafka, AsyncAPI 3.0.0 | 3 | Livré |
 | `docs/04-securite-mitre-finops.md` | Défense en profondeur, couverture MITRE ATT&CK, modèle FinOps | 4 | À venir |
 | `adr/001-uuidv7-et-idempotence.md` | ADR identifiants et idempotence | 4 | À venir |
 | `adr/002-centrifugo-vs-custom-ws.md` | ADR passerelle WebSocket | 4 | À venir |

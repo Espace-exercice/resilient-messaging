@@ -1,0 +1,678 @@
+asyncapi: 3.0.0
+
+info:
+  title: Contrat événementiel de la plateforme de messagerie résiliente
+  version: 1.0.0
+  description: |
+    Contrat événementiel de la plateforme. Il fait foi pour l'implémentation
+    (CLAUDE.md, §3.5) et reprend à l'identique les noms du référentiel
+    (CLAUDE.md, §3.4). Les cinématiques sont décrites dans
+    `docs/03-donnees-et-flux.md`.
+
+    ## Point de vue
+
+    Les opérations sont décrites du point de vue de la plateforme :
+
+    - Canaux WebSocket Centrifugo (plan Public) : la plateforme publie
+      (`send`), les terminaux reçoivent. Aucune opération `receive` n'est
+      définie sur ces canaux : la publication par les clients est
+      désactivée et l'envoi d'un message passe exclusivement par
+      `POST /v1/messages` (contrat `api/openapi.yaml`).
+    - Topics Kafka (internes) : la plateforme produit (`send`) et consomme
+      (`receive`). Ils ne sont jamais exposés hors du cluster.
+
+    ## Partitionnement et corrélation
+
+    La clé de partition des topics `msg` et `read_pointers` est
+    `conversation_id` (liaison Kafka `key` de chaque message), ce qui
+    garantit l'ordre des événements d'une même conversation. Chaque
+    événement porte l'en-tête W3C `traceparent`, propagé depuis la requête
+    HTTP d'origine : en-tête d'enregistrement sur Kafka, étiquette (`tags`)
+    de la publication sur Centrifugo. Il sert d'identifiant de corrélation.
+
+    ## Schémas communs
+
+    Les schémas `Uuid7`, `ClientMsgId`, `Traceparent`, `WireFormat`,
+    `MlsCiphertext`, `AttachmentIds`, `NewMessage`, `DeliveryAck` et
+    `ReadPointer` sont strictement identiques dans `api/openapi.yaml`.
+  license:
+    name: Propriétaire
+
+defaultContentType: application/json
+
+servers:
+  centrifugo:
+    host: rt.messagerie.example
+    pathname: /connection/websocket
+    protocol: wss
+    title: Passerelle WebSocket Centrifugo
+    summary: Réception temps réel des terminaux, plan Public.
+    description: |
+      Connexion WebSocket (RFC 6455) servie par Centrifugo derrière la
+      chaîne edge (Global Accelerator, NLB, Cilium, Envoy), en TLS 1.3. Les
+      événements sont transmis dans le champ `data` des publications du
+      protocole client Centrifugo, au format JSON.
+
+      La connexion est authentifiée par un jeton de connexion, et chaque
+      canal `conversation:{conversation_id}` par un jeton de souscription,
+      tous deux obtenus par `POST /v1/realtime/tokens` (contrat
+      `api/openapi.yaml`). Sur repli, les mêmes messages sont obtenus par
+      `GET /v1/sync` avec `wait_seconds`.
+    security:
+      - $ref: '#/components/securitySchemes/centrifugoTokens'
+  kafka:
+    host: kafka-bootstrap.messaging.svc.cluster.local:9093
+    protocol: kafka-secure
+    protocolVersion: '3.6'
+    title: Cluster Kafka interne
+    summary: Journal d'écriture log-first, interne au cluster.
+    description: |
+      Kafka 3.6 ou ultérieur (bornes d'horodatage du filigrane de
+      stabilité), mode KRaft, 3 brokers répartis sur 3 AZ. Aucun accès
+      depuis Internet. Authentification mutuelle TLS par SVID X.509
+      SPIFFE.
+    security:
+      - $ref: '#/components/securitySchemes/spiffeMtls'
+
+channels:
+  personal:
+    address: "personal:#{user_id}"
+    title: Canal personnel
+    summary: Événements propres à l'utilisateur, synchronisation entre ses terminaux.
+    description: |
+      Le séparateur `#` active la restriction native de Centrifugo : seul
+      l'utilisateur dont l'identifiant suit `#` peut s'abonner ; aucun
+      jeton de souscription n'est requis. Porte le pointeur de lecture de
+      l'utilisateur, pour aligner ses autres terminaux, et les événements
+      de durabilité de ses pièces jointes.
+    servers:
+      - $ref: '#/servers/centrifugo'
+    parameters:
+      user_id:
+        description: Identifiant UUIDv7 de l'utilisateur, en forme canonique minuscule.
+    messages:
+      ReadPointer:
+        $ref: '#/components/messages/ReadPointer'
+      StatusUpdate:
+        $ref: '#/components/messages/StatusUpdate'
+
+  conversation:
+    address: "conversation:{conversation_id}"
+    title: Canal de conversation
+    summary: Nouveaux messages et statuts d'une conversation.
+    description: |
+      Souscription soumise à un jeton émis après contrôle d'appartenance.
+      Le retrait d'un membre entraîne son désabonnement immédiat par l'API
+      serveur de Centrifugo. L'historique du canal est conservé 120 s et
+      borné à 100 publications, pour la reprise après une coupure brève.
+    servers:
+      - $ref: '#/servers/centrifugo'
+    parameters:
+      conversation_id:
+        description: Identifiant UUIDv7 de la conversation, en forme canonique minuscule.
+    messages:
+      NewMessage:
+        $ref: '#/components/messages/NewMessage'
+      StatusUpdate:
+        $ref: '#/components/messages/StatusUpdate'
+
+  msg:
+    address: "msg"
+    title: Topic des messages
+    summary: Journal des messages acceptés, écrit avant l'acquittement au terminal.
+    description: |
+      Écriture `acks=all`, facteur de réplication 3, `min.insync.replicas=2`,
+      élection non propre interdite. Horodatage `CreateTime` égal à celui du
+      `msg_id`, refusé par le broker s'il précède son horloge de plus de
+      5 s (`message.timestamp.before.max.ms=5000`) ou la dépasse de plus de
+      1 s (`message.timestamp.after.max.ms=1000`).
+
+      Taille maximale d'un lot (`max.message.bytes`) : 1,5 Mio, soit un
+      chiffré MLS de 1 Mio encodé en 1 398 102 caractères base64url,
+      ses métadonnées et une marge. Nombre de partitions fixé à la
+      création (DEC-19).
+    servers:
+      - $ref: '#/servers/kafka'
+    messages:
+      NewMessage:
+        $ref: '#/components/messages/NewMessage'
+    bindings:
+      kafka:
+        topic: msg
+        partitions: 48
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - delete
+          retention.ms: 604800000
+          max.message.bytes: 1572864
+        bindingVersion: 0.5.0
+
+  read_pointers:
+    address: "read_pointers"
+    title: Topic des pointeurs
+    summary: Accusés de remise et pointeurs de lecture High-Water Mark.
+    description: |
+      Mêmes garanties de réplication et d'horodatage que `msg`. Un
+      enregistrement par couple conversation et pointeur, de 4 Kio au plus,
+      contrôlé par le producteur ; la limite de lot du broker reste à sa
+      valeur par défaut de 1 Mio.
+    servers:
+      - $ref: '#/servers/kafka'
+    messages:
+      DeliveryAck:
+        $ref: '#/components/messages/DeliveryAck'
+      ReadPointer:
+        $ref: '#/components/messages/ReadPointer'
+    bindings:
+      kafka:
+        topic: read_pointers
+        partitions: 48
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - delete
+          retention.ms: 604800000
+          max.message.bytes: 1048576
+        bindingVersion: 0.5.0
+
+operations:
+  sendNewMessageToConversation:
+    action: send
+    channel:
+      $ref: '#/channels/conversation'
+    title: Diffuser un nouveau message
+    summary: fanout-worker publie chaque message consommé dans le topic msg.
+    description: |
+      Publication par l'API serveur gRPC de Centrifugo. Les terminaux
+      abonnés reçoivent la trame ; ils ne peuvent pas publier sur ce canal.
+    messages:
+      - $ref: '#/channels/conversation/messages/NewMessage'
+
+  sendStatusUpdateToConversation:
+    action: send
+    channel:
+      $ref: '#/channels/conversation'
+    title: Diffuser un statut de remise ou de lecture
+    summary: fanout-worker publie le pointeur agrégé d'un utilisateur après sa mise à jour en base.
+    messages:
+      - $ref: '#/channels/conversation/messages/StatusUpdate'
+
+  sendReadPointerToPersonal:
+    action: send
+    channel:
+      $ref: '#/channels/personal'
+    title: Aligner les terminaux d'un utilisateur sur son pointeur de lecture
+    summary: fanout-worker publie le pointeur de lecture sur le canal personnel de son utilisateur.
+    messages:
+      - $ref: '#/channels/personal/messages/ReadPointer'
+
+  sendStatusUpdateToPersonal:
+    action: send
+    channel:
+      $ref: '#/channels/personal'
+    title: Signaler la durabilité d'une pièce jointe
+    summary: attachments-api signale la réplication ou la perte d'une pièce jointe à son terminal émetteur.
+    description: |
+      Sur `attachment_replicated`, le terminal émetteur supprime sa copie
+      chiffrée locale ; sur `attachment_lost`, il réémet la pièce jointe
+      (DEC-21).
+    messages:
+      - $ref: '#/channels/personal/messages/StatusUpdate'
+
+  produceNewMessage:
+    action: send
+    channel:
+      $ref: '#/channels/msg'
+    title: Écrire un message accepté
+    summary: messaging-api écrit le message avant d'acquitter POST /v1/messages.
+    messages:
+      - $ref: '#/channels/msg/messages/NewMessage'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          pattern: '^messaging-api-[a-z0-9-]{1,40}$'
+        bindingVersion: 0.5.0
+
+  consumeNewMessage:
+    action: receive
+    channel:
+      $ref: '#/channels/msg'
+    title: Consommer les messages acceptés
+    summary: Persistance, diffusion, notifications, marquage des pièces jointes et réveil du long-polling.
+    description: |
+      Groupes de consommateurs : `messaging-writer` (persistance par lots,
+      calcul du filigrane), `fanout-worker` (diffusion Centrifugo),
+      `push-worker` (réveil des terminaux hors ligne), `attachments-api`
+      (état `referenced` des pièces jointes) et un groupe par instance de
+      `sync-api` (réveil des requêtes de long-polling).
+    messages:
+      - $ref: '#/channels/msg/messages/NewMessage'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          pattern: '^(messaging-writer|fanout-worker|push-worker|attachments-api|sync-api-[a-z0-9-]{1,40})$'
+        bindingVersion: 0.5.0
+
+  producePointerEvents:
+    action: send
+    channel:
+      $ref: '#/channels/read_pointers'
+    title: Écrire les accusés de remise et les pointeurs de lecture
+    summary: sync-api écrit un événement par couple reçu sur POST /v1/delivery-acks ou PUT read-pointer.
+    messages:
+      - $ref: '#/channels/read_pointers/messages/DeliveryAck'
+      - $ref: '#/channels/read_pointers/messages/ReadPointer'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          pattern: '^sync-api-[a-z0-9-]{1,40}$'
+        bindingVersion: 0.5.0
+
+  consumePointerEvents:
+    action: receive
+    channel:
+      $ref: '#/channels/read_pointers'
+    title: Consommer les accusés de remise et les pointeurs de lecture
+    summary: fanout-worker met à jour les pointeurs en base, de façon monotone, puis publie les statuts.
+    messages:
+      - $ref: '#/channels/read_pointers/messages/DeliveryAck'
+      - $ref: '#/channels/read_pointers/messages/ReadPointer'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          const: fanout-worker
+        bindingVersion: 0.5.0
+
+components:
+  securitySchemes:
+    centrifugoTokens:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Jeton de connexion Centrifugo, transmis dans la commande `connect`
+        du protocole client, et jetons de souscription aux canaux
+        `conversation:{conversation_id}`, transmis dans la commande
+        `subscribe`. Durée de vie de 300 s, émis par
+        `POST /v1/realtime/tokens` après vérification du jeton d'accès lié
+        par DPoP.
+    spiffeMtls:
+      type: X509
+      description: |
+        Authentification mutuelle TLS par SVID X.509 SPIFFE, durée de vie
+        de 1 h, renouvelés par `spiffe-helper` ; autorisation par
+        identité SPIFFE et listes de contrôle d'accès Kafka par topic et
+        par groupe.
+
+  correlationIds:
+    Traceparent:
+      description: Corrélation distribuée par l'en-tête W3C traceparent.
+      location: $message.header#/traceparent
+
+  messageTraits:
+    TracedEvent:
+      headers:
+        $ref: '#/components/schemas/EventHeaders'
+      correlationId:
+        $ref: '#/components/correlationIds/Traceparent'
+
+  messages:
+    NewMessage:
+      name: NewMessage
+      title: Nouveau message
+      summary: Message chiffré MLS accepté par la plateforme.
+      description: |
+        Clé de partition Kafka : `conversation_id`. Identique, champ par
+        champ, aux éléments de `messages` et `provisional` renvoyés par
+        `GET /v1/sync`.
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/TracedEvent'
+      payload:
+        $ref: '#/components/schemas/NewMessage'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/Uuid7'
+          bindingVersion: 0.5.0
+      examples:
+        - name: messageApplicatif
+          summary: Message applicatif dans une conversation.
+          headers:
+            traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+            schema_version: '1'
+          payload:
+            msg_id: 0193b5e2-7c4a-7d10-9f3e-2b8c1a4d5e6f
+            client_msg_id: 0193b5e2-7a01-7c22-8a10-5d6e7f8091a2
+            conversation_id: 0193a0c4-11aa-7b3c-9d4e-0f1a2b3c4d5e
+            sender_user_id: 01938f00-2b3c-7d4e-8f5a-6b7c8d9e0f1a
+            sender_device_id: 01938f01-3c4d-7e5f-a06b-7c8d9e0f1a2b
+            wire_format: mls_private_message
+            mls_epoch: 42
+            ciphertext: AAEAAgADAAQABQAGAAcACAAJAAoACwAMAA0ADgAP
+            attachment_ids: []
+
+    DeliveryAck:
+      name: DeliveryAck
+      title: Accusé de remise
+      summary: Pointeur de remise d'un terminal pour une conversation.
+      description: |
+        Clé de partition Kafka : `conversation_id`. Un événement par couple
+        `conversation_id` et `last_delivered_msg_id` reçu sur
+        `POST /v1/delivery-acks` ; `device_id` est toujours présent dans le
+        topic.
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/TracedEvent'
+      payload:
+        $ref: '#/components/schemas/DeliveryAck'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/Uuid7'
+          bindingVersion: 0.5.0
+      examples:
+        - name: accuseDeRemise
+          headers:
+            traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
+            schema_version: '1'
+          payload:
+            conversation_id: 0193a0c4-11aa-7b3c-9d4e-0f1a2b3c4d5e
+            user_id: 01938f10-4d5e-7f60-b17c-8d9e0f1a2b3c
+            device_id: 01938f11-5e6f-7071-8c2d-9e0f1a2b3c4d
+            last_delivered_msg_id: 0193b5e2-7c4a-7d10-9f3e-2b8c1a4d5e6f
+
+    ReadPointer:
+      name: ReadPointer
+      title: Pointeur de lecture
+      summary: Pointeur de lecture d'un utilisateur pour une conversation.
+      description: |
+        Clé de partition Kafka : `conversation_id`. Produit à partir de
+        `PUT /v1/conversations/{conversation_id}/read-pointer` ; republié
+        sur `personal:#{user_id}` pour aligner les autres terminaux de
+        l'utilisateur. `device_id` désigne le terminal d'origine.
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/TracedEvent'
+      payload:
+        $ref: '#/components/schemas/ReadPointer'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/Uuid7'
+          bindingVersion: 0.5.0
+      examples:
+        - name: pointeurDeLecture
+          headers:
+            traceparent: 00-0af7651916cd43dd8448eb211c80319c-c8be7c827a314442-01
+            schema_version: '1'
+          payload:
+            conversation_id: 0193a0c4-11aa-7b3c-9d4e-0f1a2b3c4d5e
+            user_id: 01938f10-4d5e-7f60-b17c-8d9e0f1a2b3c
+            device_id: 01938f11-5e6f-7071-8c2d-9e0f1a2b3c4d
+            last_read_msg_id: 0193b5e2-7c4a-7d10-9f3e-2b8c1a4d5e6f
+
+    StatusUpdate:
+      name: StatusUpdate
+      title: Mise à jour de statut
+      summary: Statut de remise ou de lecture d'un utilisateur, ou durabilité d'une pièce jointe.
+      description: |
+        Publié uniquement sur Centrifugo. Sur `conversation:{conversation_id}`,
+        `kind` vaut `delivered` (maximum des pointeurs de remise des
+        terminaux de l'utilisateur) ou `read` (pointeur de lecture de
+        l'utilisateur), avec `msg_id`. Sur `personal:#{user_id}`, `kind`
+        vaut `attachment_replicated` ou `attachment_lost`, avec
+        `attachment_id`.
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/TracedEvent'
+      payload:
+        $ref: '#/components/schemas/StatusUpdate'
+      examples:
+        - name: statutLu
+          headers:
+            traceparent: 00-0af7651916cd43dd8448eb211c80319c-d9cf8d938b425553-01
+            schema_version: '1'
+          payload:
+            kind: read
+            conversation_id: 0193a0c4-11aa-7b3c-9d4e-0f1a2b3c4d5e
+            user_id: 01938f10-4d5e-7f60-b17c-8d9e0f1a2b3c
+            msg_id: 0193b5e2-7c4a-7d10-9f3e-2b8c1a4d5e6f
+
+  schemas:
+    # ------------------------------------------------------------------
+    # Schémas communs, strictement identiques dans api/asyncapi.yaml.
+    # Toute modification s'applique aux deux contrats.
+    # ------------------------------------------------------------------
+    Uuid7:
+      title: Uuid7
+      description: >-
+        Identifiant UUIDv7 (RFC 9562) en forme canonique minuscule. La forme
+        minuscule est imposée pour que l'ordre lexicographique des chaînes
+        coïncide avec l'ordre des octets, donc avec l'ordre des messages.
+      type: string
+      format: uuid
+      minLength: 36
+      maxLength: 36
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    ClientMsgId:
+      title: ClientMsgId
+      description: >-
+        Identifiant client_msg_id généré par le terminal et transmis dans
+        l'en-tête Idempotency-Key : UUIDv7 recommandé, UUIDv4 toléré, en
+        forme canonique minuscule.
+      type: string
+      format: uuid
+      minLength: 36
+      maxLength: 36
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    Traceparent:
+      title: Traceparent
+      description: Contexte de trace W3C Trace Context, version 00.
+      type: string
+      minLength: 55
+      maxLength: 55
+      pattern: '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+    WireFormat:
+      title: WireFormat
+      description: >-
+        Format de message MLS (RFC 9420) : mls_private_message pour un
+        message applicatif, mls_public_message pour un Commit ou une
+        Proposal, mls_welcome pour l'accueil d'un nouveau membre.
+      type: string
+      enum:
+        - mls_private_message
+        - mls_public_message
+        - mls_welcome
+    MlsCiphertext:
+      title: MlsCiphertext
+      description: >-
+        Message MLS sérialisé, encodé en base64url sans remplissage. Le
+        serveur n'en lit que le format, le groupe et l'époque. Plafond de
+        1 Mio décodé, soit 1 398 102 caractères ; un message applicatif est
+        limité à 64 Kio décodés, soit 87 382 caractères, contrainte portée
+        par les schémas qui associent le chiffré à son format.
+      type: string
+      minLength: 1
+      maxLength: 1398102
+      pattern: '^[A-Za-z0-9_-]+$'
+    AttachmentIds:
+      title: AttachmentIds
+      description: >-
+        Identifiants des pièces jointes référencées par le message, au plus
+        10 : ce plafond borne le contrôle de durabilité réalisé avant
+        acceptation et la taille du message MLS qui porte les clés de
+        contenu.
+      type: array
+      maxItems: 10
+      uniqueItems: true
+      items:
+        $ref: '#/components/schemas/Uuid7'
+    NewMessage:
+      title: NewMessage
+      description: >-
+        Message accepté par la plateforme. Charge utile de l'événement
+        NewMessage (topic Kafka msg, canal conversation:{conversation_id})
+        et élément des messages renvoyés par GET /v1/sync.
+      type: object
+      additionalProperties: false
+      required:
+        - msg_id
+        - client_msg_id
+        - conversation_id
+        - sender_user_id
+        - sender_device_id
+        - wire_format
+        - mls_epoch
+        - ciphertext
+        - attachment_ids
+      properties:
+        msg_id:
+          $ref: '#/components/schemas/Uuid7'
+        client_msg_id:
+          $ref: '#/components/schemas/ClientMsgId'
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        sender_user_id:
+          $ref: '#/components/schemas/Uuid7'
+        sender_device_id:
+          $ref: '#/components/schemas/Uuid7'
+        wire_format:
+          $ref: '#/components/schemas/WireFormat'
+        mls_epoch:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        ciphertext:
+          $ref: '#/components/schemas/MlsCiphertext'
+        attachment_ids:
+          $ref: '#/components/schemas/AttachmentIds'
+      if:
+        properties:
+          wire_format:
+            const: mls_private_message
+      then:
+        properties:
+          ciphertext:
+            maxLength: 87382
+    DeliveryAck:
+      title: DeliveryAck
+      description: >-
+        Pointeur de remise High-Water Mark, monotone. Tenu par terminal :
+        device_id est présent dans les événements du topic read_pointers ;
+        il est omis dans les pointeurs agrégés par utilisateur que renvoie
+        GET /v1/sync pour les autres membres.
+      type: object
+      additionalProperties: false
+      required:
+        - conversation_id
+        - user_id
+        - last_delivered_msg_id
+      properties:
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        user_id:
+          $ref: '#/components/schemas/Uuid7'
+        device_id:
+          $ref: '#/components/schemas/Uuid7'
+        last_delivered_msg_id:
+          $ref: '#/components/schemas/Uuid7'
+    ReadPointer:
+      title: ReadPointer
+      description: >-
+        Pointeur de lecture High-Water Mark, monotone, tenu par utilisateur.
+        device_id désigne le terminal d'origine ; il est présent dans le
+        topic read_pointers et sur le canal personal:#{user_id}, omis dans
+        les pointeurs des autres membres renvoyés par GET /v1/sync.
+      type: object
+      additionalProperties: false
+      required:
+        - conversation_id
+        - user_id
+        - last_read_msg_id
+      properties:
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        user_id:
+          $ref: '#/components/schemas/Uuid7'
+        device_id:
+          $ref: '#/components/schemas/Uuid7'
+        last_read_msg_id:
+          $ref: '#/components/schemas/Uuid7'
+    # ------------------------------------------------------------------
+    # Fin des schémas communs.
+    # ------------------------------------------------------------------
+
+    EventHeaders:
+      title: EventHeaders
+      description: >-
+        En-têtes d'un événement : en-têtes d'enregistrement sur Kafka,
+        étiquettes de la publication sur Centrifugo.
+      type: object
+      additionalProperties: false
+      required:
+        - traceparent
+        - schema_version
+      properties:
+        traceparent:
+          $ref: '#/components/schemas/Traceparent'
+        tracestate:
+          description: État de trace W3C associé, facultatif.
+          type: string
+          maxLength: 512
+        schema_version:
+          description: Version majeure du schéma de la charge utile.
+          type: string
+          const: '1'
+    StatusUpdate:
+      title: StatusUpdate
+      description: >-
+        Statut publié sur Centrifugo. Les natures delivered et read portent
+        msg_id ; les natures attachment_replicated et attachment_lost
+        portent attachment_id.
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - conversation_id
+        - user_id
+      properties:
+        kind:
+          type: string
+          enum:
+            - delivered
+            - read
+            - attachment_replicated
+            - attachment_lost
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        user_id:
+          $ref: '#/components/schemas/Uuid7'
+        msg_id:
+          $ref: '#/components/schemas/Uuid7'
+        attachment_id:
+          $ref: '#/components/schemas/Uuid7'
+      if:
+        properties:
+          kind:
+            enum:
+              - delivered
+              - read
+      then:
+        required:
+          - msg_id
+        not:
+          required:
+            - attachment_id
+      else:
+        required:
+          - attachment_id
+        not:
+          required:
+            - msg_id

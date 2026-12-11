@@ -1,0 +1,1394 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://spec.openapis.org/oas/3.1/dialect/base
+
+info:
+  title: API publique de la plateforme de messagerie résiliente
+  version: 1.0.0
+  summary: Contrat REST du plan Public BYOD, source de vérité pour l'implémentation.
+  description: |
+    Contrat REST public de la plateforme. Il fait foi pour l'implémentation
+    (CLAUDE.md, §3.5) et reprend à l'identique les noms du référentiel
+    (CLAUDE.md, §3.4). Les cinématiques sont décrites dans
+    `docs/03-donnees-et-flux.md`, les exigences de sécurité dans
+    `docs/02-architectures-couplees.md`.
+
+    ## Principes
+
+    - Envoi exclusivement par `POST /v1/messages` ; le WebSocket Centrifugo
+      est en réception seule (contrat `api/asyncapi.yaml`).
+    - Le serveur ne manipule que des contenus chiffrés MLS (RFC 9420).
+    - Identité de l'émetteur, du terminal et de l'utilisateur toujours
+      dérivée du jeton d'accès, jamais du corps de la requête.
+    - Les schémas `Uuid7`, `ClientMsgId`, `Traceparent`, `WireFormat`,
+      `MlsCiphertext`, `AttachmentIds`, `NewMessage`, `DeliveryAck` et
+      `ReadPointer` sont strictement identiques dans `api/asyncapi.yaml`.
+
+    ## Authentification
+
+    OAuth 2.1, code d'autorisation avec PKCE (`S256`) auprès de Keycloak
+    (royaume `public`). Les jetons d'accès, d'une durée de vie de 300 s au
+    plus, sont liés à la clé du terminal par DPoP (RFC 9449) : chaque requête
+    porte `Authorization: DPoP <jeton>` et un en-tête `DPoP` contenant une
+    preuve signée par la clé non extractible du terminal. Le serveur peut
+    exiger un nonce (`DPoP-Nonce`, RFC 9449, §8).
+
+    ## Couverture de l'OWASP API Security Top 10 (2023)
+
+    | Risque | Mesure dans ce contrat |
+    | --- | --- |
+    | API1 Broken Object Level Authorization | Contrôle d'appartenance décrit pour chaque opération (`x-object-level-authorization`) ; un non-membre reçoit `404`, indiscernable d'un objet inexistant |
+    | API2 Broken Authentication | OAuth 2.1 + PKCE, jetons courts liés par DPoP, nonce serveur, preuve vérifiée par OPA à l'edge |
+    | API3 Broken Object Property Level Authorization | `additionalProperties: false` sur tous les schémas ; identités dérivées du jeton ; pointeurs d'autres utilisateurs sans identifiant de terminal |
+    | API4 Unrestricted Resource Consumption | Plafonds de pagination (`limit` ≤ 100), d'attente (`wait_seconds` ≤ 30), de tailles, de tableaux ; limitation de débit par terminal (`x-rate-limit`) |
+    | API5 Broken Function Level Authorization | Portées OAuth par opération ; aucune fonction d'administration exposée sur ce plan |
+    | API6 Unrestricted Access to Sensitive Business Flows | Limitation de débit par terminal sur l'envoi et les pièces jointes ; délestage N2 et N3 (`429`) |
+    | API7 Server Side Request Forgery | Aucun paramètre ne porte d'URL fournie par le client ; les URL de pièces jointes sont générées par le serveur |
+    | API8 Security Misconfiguration | TLS 1.3 seul, erreurs RFC 9457 sans détail interne, validation du schéma à l'edge |
+    | API9 Improper Inventory Management | Version majeure dans le chemin (`/v1`), contrat unique versionné, aucune route hors contrat routée par Envoy |
+    | API10 Unsafe Consumption of APIs | Aucune réponse de tiers relayée au client ; S3 est accédé par le terminal au moyen d'URL signées et contraintes |
+
+    ## Limitation de débit
+
+    Chaque réponse porte `RateLimit-Limit`, `RateLimit-Remaining` et
+    `RateLimit-Reset` ; chaque refus `429` ou `503` porte `Retry-After`. Les
+    quotas par terminal (`x-rate-limit`) sont des paramètres de
+    dimensionnement : le débit nominal de 5 000 msg/s réparti sur 150 000
+    terminaux connectés représente 0,033 msg/s par terminal, et les quotas
+    laissent une marge d'au moins deux ordres de grandeur pour le rejeu
+    d'une file d'émission après reconnexion.
+
+    ## Erreurs
+
+    Toutes les erreurs sont au format RFC 9457 (`application/problem+json`,
+    schéma `ProblemDetails`). Le champ `type` prend l'une des valeurs
+    énumérées par le schéma.
+  license:
+    name: Propriétaire
+    identifier: LicenseRef-Proprietary
+
+servers:
+  - url: https://api.messagerie.example
+    description: >-
+      Point d'entrée public (adresses anycast Global Accelerator, Envoy). Le
+      nom d'hôte est fixé par environnement.
+
+security:
+  - dpopOAuth: []
+
+tags:
+  - name: Messages
+    description: Envoi idempotent des messages chiffrés.
+  - name: Synchronisation
+    description: Synchronisation différentielle et repli en long-polling.
+  - name: Statuts
+    description: Pointeurs High-Water Mark de remise et de lecture.
+  - name: Pièces jointes
+    description: URL pré-signées de téléversement et de téléchargement.
+  - name: Temps réel
+    description: Jetons d'accès à la passerelle Centrifugo.
+
+paths:
+  /v1/messages:
+    post:
+      operationId: sendMessage
+      tags: [Messages]
+      summary: Envoyer un message chiffré
+      description: |
+        Accepte un message MLS et l'écrit dans le topic Kafka `msg`
+        (`acks=all`, `min.insync.replicas=2`) avant d'acquitter. Le `msg_id`
+        UUIDv7 est attribué par le serveur.
+
+        Idempotence : l'en-tête `Idempotency-Key` porte le `client_msg_id`.
+        Une requête rejouée avec la même clé par le même terminal reçoit
+        `200` et le `msg_id` d'origine pendant 24 h au moins ; une clé
+        réutilisée avec un corps différent reçoit `422`.
+
+        Pièces jointes : chaque `attachment_ids` doit désigner un objet
+        présent et complet dans S3, rattaché à la même conversation et
+        téléversé par le même terminal ; sinon `409` (DEC-21).
+
+        Taille maximale du corps : 1,5 Mio, soit le chiffré maximal de
+        1 398 102 caractères et ses métadonnées.
+      security:
+        - dpopOAuth: [messages:write]
+      x-object-level-authorization: >-
+        L'utilisateur du jeton doit être membre de `conversation_id`, sinon
+        `404`. Le terminal du jeton devient `sender_device_id`, l'utilisateur
+        `sender_user_id`. Chaque `attachment_ids` doit appartenir à la même
+        conversation et avoir été téléversé par ce terminal, sinon `409`.
+      x-rate-limit:
+        key: device_id
+        limit: 300
+        window_seconds: 60
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/DPoPProof'
+        - $ref: '#/components/parameters/Traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+      responses:
+        '201':
+          description: Message accepté et écrit dans Kafka.
+          headers:
+            RateLimit-Limit:
+              $ref: '#/components/headers/RateLimit-Limit'
+            RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimit-Remaining'
+            RateLimit-Reset:
+              $ref: '#/components/headers/RateLimit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SendMessageResponse'
+        '200':
+          description: Rejeu d'une requête déjà acceptée ; le `msg_id` d'origine est renvoyé.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/Idempotent-Replayed'
+            RateLimit-Limit:
+              $ref: '#/components/headers/RateLimit-Limit'
+            RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimit-Remaining'
+            RateLimit-Reset:
+              $ref: '#/components/headers/RateLimit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SendMessageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/sync:
+    get:
+      operationId: syncMessages
+      tags: [Synchronisation]
+      summary: Synchroniser les messages et les pointeurs depuis un curseur
+      description: |
+        Renvoie les messages des conversations de l'utilisateur dont le
+        `msg_id` est strictement supérieur à `since_msg_id`.
+
+        - `messages` : messages stables, c'est-à-dire antérieurs au
+          filigrane de stabilité ; seuls eux font avancer
+          `next_since_msg_id`.
+        - `provisional` : messages récents non encore stables, à afficher
+          sans faire avancer le curseur.
+        - `delivery_pointers` et `read_pointers` : pointeurs modifiés depuis
+          la synchronisation précédente ; pour les autres utilisateurs, le
+          pointeur de remise est agrégé par utilisateur et ne porte pas
+          d'identifiant de terminal.
+
+        Long-polling : avec `wait_seconds` > 0 et sans nouveauté, la requête
+        est tenue jusqu'à l'arrivée d'un message ou jusqu'à l'échéance, puis
+        renvoie `200` avec des tableaux éventuellement vides. Valeur
+        recommandée en repli : 25 s.
+
+        Une page compte au plus `limit` messages stables et 8 Mio de
+        chiffré : 100 messages applicatifs de 64 Kio représentent 6,25 Mio,
+        la marge couvre un message de gestion de groupe de 1 Mio au plus.
+      security:
+        - dpopOAuth: [messages:read]
+      x-object-level-authorization: >-
+        Aucun identifiant d'objet n'est fourni : les résultats sont filtrés
+        sur les conversations dont l'utilisateur du jeton est membre, et sur
+        les messages postérieurs à l'ajout du terminal du jeton au groupe
+        MLS.
+      x-rate-limit:
+        key: device_id
+        limit: 120
+        window_seconds: 60
+      parameters:
+        - $ref: '#/components/parameters/SinceMsgId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/WaitSeconds'
+        - $ref: '#/components/parameters/DPoPProof'
+        - $ref: '#/components/parameters/Traceparent'
+      responses:
+        '200':
+          description: Page de synchronisation.
+          headers:
+            RateLimit-Limit:
+              $ref: '#/components/headers/RateLimit-Limit'
+            RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimit-Remaining'
+            RateLimit-Reset:
+              $ref: '#/components/headers/RateLimit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/conversations/{conversation_id}/read-pointer:
+    put:
+      operationId: updateReadPointer
+      tags: [Statuts]
+      summary: Avancer le pointeur de lecture de l'utilisateur
+      description: |
+        Publie un événement `ReadPointer` dans le topic `read_pointers`. La
+        mise à jour est monotone : une valeur inférieure au pointeur stocké
+        est acceptée sans effet. Un pointeur dont l'horodatage dépasse
+        l'horloge du serveur de plus de 1 s est refusé (`400`).
+
+        En délestage N2, la requête est refusée en `429` avec
+        `Retry-After` ; le terminal conserve le pointeur et le renvoie plus
+        tard, sans perte.
+      security:
+        - dpopOAuth: [pointers:write]
+      x-object-level-authorization: >-
+        L'utilisateur du jeton doit être membre de `conversation_id`, sinon
+        `404`. Le pointeur est enregistré pour l'utilisateur du jeton ;
+        aucun champ ne permet de désigner un autre utilisateur.
+      x-rate-limit:
+        key: device_id
+        limit: 120
+        window_seconds: 60
+      parameters:
+        - $ref: '#/components/parameters/ConversationIdPath'
+        - $ref: '#/components/parameters/DPoPProof'
+        - $ref: '#/components/parameters/Traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReadPointerRequest'
+      responses:
+        '202':
+          description: Pointeur accepté et publié dans `read_pointers`.
+          headers:
+            RateLimit-Limit:
+              $ref: '#/components/headers/RateLimit-Limit'
+            RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimit-Remaining'
+            RateLimit-Reset:
+              $ref: '#/components/headers/RateLimit-Reset'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/delivery-acks:
+    post:
+      operationId: acknowledgeDeliveries
+      tags: [Statuts]
+      summary: Accuser la remise de messages par lot
+      description: |
+        Publie un événement `DeliveryAck` par couple dans le topic
+        `read_pointers`. Le lot compte de 1 à 100 couples `conversation_id`
+        et `last_delivered_msg_id`. Si une conversation figure plusieurs
+        fois, le plus grand pointeur est retenu. La mise à jour est
+        monotone et le pointeur est tenu par terminal.
+
+        Le lot est validé en bloc : si une seule conversation est inconnue
+        ou si l'utilisateur n'en est pas membre, la requête entière est
+        refusée en `404` et aucun pointeur n'est appliqué.
+
+        En délestage N2, la requête est refusée en `429` avec
+        `Retry-After`, sans perte.
+      security:
+        - dpopOAuth: [pointers:write]
+      x-object-level-authorization: >-
+        L'utilisateur du jeton doit être membre de chaque `conversation_id`
+        du lot, sinon `404` pour la requête entière. Les pointeurs sont
+        enregistrés pour le terminal du jeton.
+      x-rate-limit:
+        key: device_id
+        limit: 60
+        window_seconds: 60
+      parameters:
+        - $ref: '#/components/parameters/DPoPProof'
+        - $ref: '#/components/parameters/Traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeliveryAcksRequest'
+      responses:
+        '202':
+          description: Lot accepté et publié dans `read_pointers`.
+          headers:
+            RateLimit-Limit:
+              $ref: '#/components/headers/RateLimit-Limit'
+            RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimit-Remaining'
+            RateLimit-Reset:
+              $ref: '#/components/headers/RateLimit-Reset'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/attachments/presigned-url:
+    post:
+      operationId: createAttachmentUploadUrl
+      tags: [Pièces jointes]
+      summary: Obtenir une URL de téléversement pour une pièce jointe chiffrée
+      description: |
+        Contrôle la taille déclarée du chiffré (100 Mio au plus, surcoût du
+        chiffrement par blocs compris), le type déclaré (liste fermée) et
+        l'appartenance à la conversation, puis émet une URL PUT signée,
+        valable 300 s et à usage unique. Les octets sont téléversés
+        directement vers S3 et ne transitent jamais par les services.
+
+        La signature impose les en-têtes renvoyés dans `required_headers` :
+        taille exacte, somme de contrôle SHA-256, écriture conditionnelle
+        `If-None-Match: *`, étiquette `state=pending` et chiffrement
+        SSE-KMS. Un objet non référencé par un message est purgé après 24 h.
+      security:
+        - dpopOAuth: [attachments:write]
+      x-object-level-authorization: >-
+        L'utilisateur du jeton doit être membre de `conversation_id`, sinon
+        `404`. La pièce jointe est rattachée au terminal du jeton, seul
+        autorisé à la référencer dans un message.
+      x-rate-limit:
+        key: device_id
+        limit: 30
+        window_seconds: 60
+      parameters:
+        - $ref: '#/components/parameters/DPoPProof'
+        - $ref: '#/components/parameters/Traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PresignedUrlRequest'
+      responses:
+        '201':
+          description: URL de téléversement émise ; pièce jointe à l'état `pending`.
+          headers:
+            RateLimit-Limit:
+              $ref: '#/components/headers/RateLimit-Limit'
+            RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimit-Remaining'
+            RateLimit-Reset:
+              $ref: '#/components/headers/RateLimit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresignedUrlResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/attachments/{attachment_id}/download-url:
+    get:
+      operationId: getAttachmentDownloadUrl
+      tags: [Pièces jointes]
+      summary: Obtenir une URL de téléchargement pour une pièce jointe
+      description: |
+        Émet une URL GET signée, valable 300 s, après contrôle
+        d'appartenance. Le terminal vérifie la somme SHA-256 portée par le
+        message MLS puis déchiffre localement.
+
+        Une pièce jointe perdue lors d'une bascule régionale et en cours de
+        réémission par son terminal émetteur reçoit `409` avec
+        `Retry-After`.
+      security:
+        - dpopOAuth: [attachments:read]
+      x-object-level-authorization: >-
+        L'utilisateur du jeton doit être membre, au moment de la requête, de
+        la conversation à laquelle la pièce jointe est rattachée, et la
+        pièce jointe doit être référencée par un message. Dans tous les
+        autres cas (pièce jointe inconnue, purgée, non référencée, ou
+        utilisateur non membre), la réponse est `404`.
+      x-rate-limit:
+        key: device_id
+        limit: 120
+        window_seconds: 60
+      parameters:
+        - $ref: '#/components/parameters/AttachmentIdPath'
+        - $ref: '#/components/parameters/DPoPProof'
+        - $ref: '#/components/parameters/Traceparent'
+      responses:
+        '200':
+          description: URL de téléchargement émise.
+          headers:
+            RateLimit-Limit:
+              $ref: '#/components/headers/RateLimit-Limit'
+            RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimit-Remaining'
+            RateLimit-Reset:
+              $ref: '#/components/headers/RateLimit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DownloadUrlResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/realtime/tokens:
+    post:
+      operationId: createRealtimeTokens
+      tags: [Temps réel]
+      summary: Obtenir les jetons de connexion et de souscription Centrifugo
+      description: |
+        Un navigateur ne peut pas joindre d'en-tête `Authorization` ni de
+        preuve DPoP à l'établissement d'un WebSocket. Cette opération,
+        protégée par DPoP, émet donc un jeton de connexion Centrifugo et des
+        jetons de souscription aux canaux `conversation:{conversation_id}`
+        demandés, d'une durée de vie de 300 s alignée sur celle du jeton
+        d'accès. Le canal `personal:#{user_id}` ne demande pas de jeton de
+        souscription : le séparateur `#` le restreint à son utilisateur.
+
+        Le terminal renouvelle ses jetons avant échéance en rappelant cette
+        opération. Le retrait d'un membre entraîne son désabonnement
+        immédiat par l'API serveur de Centrifugo, indépendamment de la durée
+        de vie des jetons.
+
+        Cette route complète le référentiel du §3.4 de CLAUDE.md, qui ne
+        nomme pas l'émission des jetons Centrifugo prévue par
+        `docs/02-architectures-couplees.md` (§6.2).
+      security:
+        - dpopOAuth: [messages:read]
+      x-object-level-authorization: >-
+        L'utilisateur du jeton doit être membre de chaque `conversation_id`
+        demandé, sinon `404` pour la requête entière. Les jetons émis sont
+        liés à l'utilisateur et au terminal du jeton d'accès.
+      x-rate-limit:
+        key: device_id
+        limit: 30
+        window_seconds: 60
+      parameters:
+        - $ref: '#/components/parameters/DPoPProof'
+        - $ref: '#/components/parameters/Traceparent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RealtimeTokensRequest'
+      responses:
+        '201':
+          description: Jetons émis.
+          headers:
+            RateLimit-Limit:
+              $ref: '#/components/headers/RateLimit-Limit'
+            RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimit-Remaining'
+            RateLimit-Reset:
+              $ref: '#/components/headers/RateLimit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RealtimeTokensResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+components:
+  securitySchemes:
+    dpopOAuth:
+      type: oauth2
+      description: |
+        OAuth 2.1, code d'autorisation avec PKCE obligatoire (méthode
+        `S256`), client public sans secret. Jetons d'accès liés au terminal
+        par DPoP (RFC 9449) : `Authorization: DPoP <jeton>` et en-tête
+        `DPoP` portant une preuve qui couvre la méthode (`htm`), l'URL
+        (`htu`), l'instant (`iat`), un identifiant unique (`jti`) et
+        l'empreinte du jeton (`ath`). La clé publique de la preuve doit
+        correspondre à la revendication `cnf.jkt` du jeton. Jetons de
+        rafraîchissement à rotation, également liés par DPoP.
+      flows:
+        authorizationCode:
+          authorizationUrl: https://auth.messagerie.example/realms/public/protocol/openid-connect/auth
+          tokenUrl: https://auth.messagerie.example/realms/public/protocol/openid-connect/token
+          refreshUrl: https://auth.messagerie.example/realms/public/protocol/openid-connect/token
+          scopes:
+            messages:write: Envoyer des messages.
+            messages:read: Synchroniser les messages et obtenir les jetons temps réel.
+            pointers:write: Publier les accusés de remise et le pointeur de lecture.
+            attachments:write: Téléverser des pièces jointes.
+            attachments:read: Télécharger des pièces jointes.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >-
+        Valeur du `client_msg_id` généré par le terminal (UUIDv7 recommandé,
+        UUIDv4 toléré), en forme canonique minuscule et sans guillemets.
+      schema:
+        $ref: '#/components/schemas/ClientMsgId'
+    DPoPProof:
+      name: DPoP
+      in: header
+      required: true
+      description: Preuve DPoP (RFC 9449) au format JWS compact, signée par la clé du terminal.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 4096
+        pattern: '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+    Traceparent:
+      name: traceparent
+      in: header
+      required: false
+      description: >-
+        Contexte de trace W3C ; propagé jusqu'aux en-têtes des
+        enregistrements Kafka. Généré par Envoy s'il est absent.
+      schema:
+        $ref: '#/components/schemas/Traceparent'
+    SinceMsgId:
+      name: since_msg_id
+      in: query
+      required: false
+      description: >-
+        Curseur de synchronisation : `next_since_msg_id` de la réponse
+        précédente. Absent lors de la première synchronisation d'un
+        terminal, qui part de son ajout aux groupes MLS. Un curseur
+        antérieur à la rétention serveur reçoit `410`.
+      schema:
+        $ref: '#/components/schemas/Uuid7'
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Nombre maximal de messages stables renvoyés.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 100
+    WaitSeconds:
+      name: wait_seconds
+      in: query
+      required: false
+      description: >-
+        Durée maximale d'attente en long-polling. 0 pour une réponse
+        immédiate ; 25 recommandé en repli, soit 5 s de marge sous le
+        maximum.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 30
+        default: 0
+    ConversationIdPath:
+      name: conversation_id
+      in: path
+      required: true
+      description: Identifiant de la conversation.
+      schema:
+        $ref: '#/components/schemas/Uuid7'
+    AttachmentIdPath:
+      name: attachment_id
+      in: path
+      required: true
+      description: Identifiant de la pièce jointe.
+      schema:
+        $ref: '#/components/schemas/Uuid7'
+
+  headers:
+    RateLimit-Limit:
+      description: Quota de requêtes de la fenêtre courante pour ce terminal et cette opération.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 100000
+    RateLimit-Remaining:
+      description: Requêtes restantes dans la fenêtre courante.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 100000
+    RateLimit-Reset:
+      description: Nombre de secondes avant la réinitialisation du quota.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 3600
+    Retry-After:
+      description: Nombre de secondes à attendre avant une nouvelle tentative.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 3600
+    DPoP-Nonce:
+      description: Nonce serveur à inclure dans la prochaine preuve DPoP (RFC 9449, §8).
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+        pattern: '^[A-Za-z0-9_-]+$'
+    WWW-Authenticate:
+      description: >-
+        Défi d'authentification du schéma DPoP, par exemple
+        `DPoP error="use_dpop_nonce"` ou `DPoP error="invalid_token"`.
+      schema:
+        type: string
+        maxLength: 512
+    Idempotent-Replayed:
+      description: Présent et égal à `true` lorsque la réponse est celle d'une requête déjà acceptée.
+      schema:
+        type: string
+        const: 'true'
+
+  responses:
+    BadRequest:
+      description: Requête invalide au regard du contrat (schéma, curseur, horodatage de pointeur).
+      headers:
+        RateLimit-Limit:
+          $ref: '#/components/headers/RateLimit-Limit'
+        RateLimit-Remaining:
+          $ref: '#/components/headers/RateLimit-Remaining'
+        RateLimit-Reset:
+          $ref: '#/components/headers/RateLimit-Reset'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Unauthorized:
+      description: Jeton absent, expiré ou révoqué, preuve DPoP invalide, ou nonce DPoP requis.
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWW-Authenticate'
+        DPoP-Nonce:
+          $ref: '#/components/headers/DPoP-Nonce'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Forbidden:
+      description: >-
+        Portée OAuth insuffisante pour l'opération. Un défaut d'appartenance
+        à une conversation n'est jamais signalé par `403` mais par `404`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    NotFound:
+      description: >-
+        Objet inexistant ou hors du périmètre de l'utilisateur. Les deux cas
+        sont indiscernables (anti-BOLA, OWASP API1:2023).
+      headers:
+        RateLimit-Limit:
+          $ref: '#/components/headers/RateLimit-Limit'
+        RateLimit-Remaining:
+          $ref: '#/components/headers/RateLimit-Remaining'
+        RateLimit-Reset:
+          $ref: '#/components/headers/RateLimit-Reset'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Conflict:
+      description: >-
+        Conflit d'état : époque MLS obsolète, Commit concurrent sur la même
+        époque, pièce jointe non téléversée ou en cours de restauration.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Gone:
+      description: Curseur antérieur à la rétention serveur ; le terminal doit repartir sans curseur.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    ContentTooLarge:
+      description: Corps de requête au-delà de la taille admise par l'edge pour cette opération.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    UnsupportedMediaType:
+      description: Type de contenu autre que `application/json`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    UnprocessableContent:
+      description: Clé d'idempotence déjà utilisée avec un corps de requête différent.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    TooManyRequests:
+      description: Quota du terminal dépassé, ou délestage N2 ou N3 en cours.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        RateLimit-Limit:
+          $ref: '#/components/headers/RateLimit-Limit'
+        RateLimit-Remaining:
+          $ref: '#/components/headers/RateLimit-Remaining'
+        RateLimit-Reset:
+          $ref: '#/components/headers/RateLimit-Reset'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    ServiceUnavailable:
+      description: >-
+        Dépendance critique indisponible, par exemple Kafka sous
+        `min.insync.replicas` : le terminal conserve le message dans sa file
+        d'émission et réessaie après `Retry-After`.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+
+  schemas:
+    # ------------------------------------------------------------------
+    # Schémas communs, strictement identiques dans api/asyncapi.yaml.
+    # Toute modification s'applique aux deux contrats.
+    # ------------------------------------------------------------------
+    Uuid7:
+      title: Uuid7
+      description: >-
+        Identifiant UUIDv7 (RFC 9562) en forme canonique minuscule. La forme
+        minuscule est imposée pour que l'ordre lexicographique des chaînes
+        coïncide avec l'ordre des octets, donc avec l'ordre des messages.
+      type: string
+      format: uuid
+      minLength: 36
+      maxLength: 36
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    ClientMsgId:
+      title: ClientMsgId
+      description: >-
+        Identifiant client_msg_id généré par le terminal et transmis dans
+        l'en-tête Idempotency-Key : UUIDv7 recommandé, UUIDv4 toléré, en
+        forme canonique minuscule.
+      type: string
+      format: uuid
+      minLength: 36
+      maxLength: 36
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    Traceparent:
+      title: Traceparent
+      description: Contexte de trace W3C Trace Context, version 00.
+      type: string
+      minLength: 55
+      maxLength: 55
+      pattern: '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+    WireFormat:
+      title: WireFormat
+      description: >-
+        Format de message MLS (RFC 9420) : mls_private_message pour un
+        message applicatif, mls_public_message pour un Commit ou une
+        Proposal, mls_welcome pour l'accueil d'un nouveau membre.
+      type: string
+      enum:
+        - mls_private_message
+        - mls_public_message
+        - mls_welcome
+    MlsCiphertext:
+      title: MlsCiphertext
+      description: >-
+        Message MLS sérialisé, encodé en base64url sans remplissage. Le
+        serveur n'en lit que le format, le groupe et l'époque. Plafond de
+        1 Mio décodé, soit 1 398 102 caractères ; un message applicatif est
+        limité à 64 Kio décodés, soit 87 382 caractères, contrainte portée
+        par les schémas qui associent le chiffré à son format.
+      type: string
+      minLength: 1
+      maxLength: 1398102
+      pattern: '^[A-Za-z0-9_-]+$'
+    AttachmentIds:
+      title: AttachmentIds
+      description: >-
+        Identifiants des pièces jointes référencées par le message, au plus
+        10 : ce plafond borne le contrôle de durabilité réalisé avant
+        acceptation et la taille du message MLS qui porte les clés de
+        contenu.
+      type: array
+      maxItems: 10
+      uniqueItems: true
+      items:
+        $ref: '#/components/schemas/Uuid7'
+    NewMessage:
+      title: NewMessage
+      description: >-
+        Message accepté par la plateforme. Charge utile de l'événement
+        NewMessage (topic Kafka msg, canal conversation:{conversation_id})
+        et élément des messages renvoyés par GET /v1/sync.
+      type: object
+      additionalProperties: false
+      required:
+        - msg_id
+        - client_msg_id
+        - conversation_id
+        - sender_user_id
+        - sender_device_id
+        - wire_format
+        - mls_epoch
+        - ciphertext
+        - attachment_ids
+      properties:
+        msg_id:
+          $ref: '#/components/schemas/Uuid7'
+        client_msg_id:
+          $ref: '#/components/schemas/ClientMsgId'
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        sender_user_id:
+          $ref: '#/components/schemas/Uuid7'
+        sender_device_id:
+          $ref: '#/components/schemas/Uuid7'
+        wire_format:
+          $ref: '#/components/schemas/WireFormat'
+        mls_epoch:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        ciphertext:
+          $ref: '#/components/schemas/MlsCiphertext'
+        attachment_ids:
+          $ref: '#/components/schemas/AttachmentIds'
+      if:
+        properties:
+          wire_format:
+            const: mls_private_message
+      then:
+        properties:
+          ciphertext:
+            maxLength: 87382
+    DeliveryAck:
+      title: DeliveryAck
+      description: >-
+        Pointeur de remise High-Water Mark, monotone. Tenu par terminal :
+        device_id est présent dans les événements du topic read_pointers ;
+        il est omis dans les pointeurs agrégés par utilisateur que renvoie
+        GET /v1/sync pour les autres membres.
+      type: object
+      additionalProperties: false
+      required:
+        - conversation_id
+        - user_id
+        - last_delivered_msg_id
+      properties:
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        user_id:
+          $ref: '#/components/schemas/Uuid7'
+        device_id:
+          $ref: '#/components/schemas/Uuid7'
+        last_delivered_msg_id:
+          $ref: '#/components/schemas/Uuid7'
+    ReadPointer:
+      title: ReadPointer
+      description: >-
+        Pointeur de lecture High-Water Mark, monotone, tenu par utilisateur.
+        device_id désigne le terminal d'origine ; il est présent dans le
+        topic read_pointers et sur le canal personal:#{user_id}, omis dans
+        les pointeurs des autres membres renvoyés par GET /v1/sync.
+      type: object
+      additionalProperties: false
+      required:
+        - conversation_id
+        - user_id
+        - last_read_msg_id
+      properties:
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        user_id:
+          $ref: '#/components/schemas/Uuid7'
+        device_id:
+          $ref: '#/components/schemas/Uuid7'
+        last_read_msg_id:
+          $ref: '#/components/schemas/Uuid7'
+    # ------------------------------------------------------------------
+    # Fin des schémas communs.
+    # ------------------------------------------------------------------
+
+    SendMessageRequest:
+      title: SendMessageRequest
+      description: >-
+        Corps de POST /v1/messages. Le client_msg_id est porté par l'en-tête
+        Idempotency-Key ; l'émetteur est dérivé du jeton d'accès.
+      type: object
+      additionalProperties: false
+      required:
+        - conversation_id
+        - wire_format
+        - mls_epoch
+        - ciphertext
+      properties:
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        wire_format:
+          $ref: '#/components/schemas/WireFormat'
+        mls_epoch:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        ciphertext:
+          $ref: '#/components/schemas/MlsCiphertext'
+        attachment_ids:
+          $ref: '#/components/schemas/AttachmentIds'
+      if:
+        properties:
+          wire_format:
+            const: mls_private_message
+      then:
+        properties:
+          ciphertext:
+            maxLength: 87382
+    SendMessageResponse:
+      title: SendMessageResponse
+      type: object
+      additionalProperties: false
+      required:
+        - msg_id
+        - client_msg_id
+        - conversation_id
+      properties:
+        msg_id:
+          $ref: '#/components/schemas/Uuid7'
+        client_msg_id:
+          $ref: '#/components/schemas/ClientMsgId'
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+    SyncResponse:
+      title: SyncResponse
+      type: object
+      additionalProperties: false
+      required:
+        - messages
+        - provisional
+        - delivery_pointers
+        - read_pointers
+        - next_since_msg_id
+        - has_more
+        - stable_until
+      properties:
+        messages:
+          description: Messages stables, triés par msg_id croissant.
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/NewMessage'
+        provisional:
+          description: Messages non encore stables, triés par msg_id croissant ; ils ne font pas avancer le curseur.
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/NewMessage'
+        delivery_pointers:
+          description: Pointeurs de remise modifiés depuis la synchronisation précédente.
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/DeliveryAck'
+        read_pointers:
+          description: Pointeurs de lecture modifiés depuis la synchronisation précédente.
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/ReadPointer'
+        next_since_msg_id:
+          $ref: '#/components/schemas/Uuid7'
+        has_more:
+          description: Vrai si la page est tronquée par limit, par le plafond de 8 Mio ou par celui des pointeurs.
+          type: boolean
+        stable_until:
+          description: Filigrane de stabilité appliqué à cette page (RFC 3339, UTC).
+          type: string
+          format: date-time
+          maxLength: 35
+    ReadPointerRequest:
+      title: ReadPointerRequest
+      type: object
+      additionalProperties: false
+      required:
+        - last_read_msg_id
+      properties:
+        last_read_msg_id:
+          $ref: '#/components/schemas/Uuid7'
+    DeliveryAckItem:
+      title: DeliveryAckItem
+      type: object
+      additionalProperties: false
+      required:
+        - conversation_id
+        - last_delivered_msg_id
+      properties:
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        last_delivered_msg_id:
+          $ref: '#/components/schemas/Uuid7'
+    DeliveryAcksRequest:
+      title: DeliveryAcksRequest
+      type: object
+      additionalProperties: false
+      required:
+        - acks
+      properties:
+        acks:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/DeliveryAckItem'
+    PresignedUrlRequest:
+      title: PresignedUrlRequest
+      type: object
+      additionalProperties: false
+      required:
+        - conversation_id
+        - declared_size
+        - declared_type
+        - sha256
+      properties:
+        conversation_id:
+          $ref: '#/components/schemas/Uuid7'
+        declared_size:
+          description: Taille du chiffré en octets, au plus 100 Mio (104 857 600 octets).
+          type: integer
+          minimum: 1
+          maximum: 104857600
+        declared_type:
+          description: Type MIME déclaré du fichier en clair, dans une liste fermée extensible par version mineure.
+          type: string
+          enum:
+            - image/jpeg
+            - image/png
+            - image/gif
+            - image/webp
+            - image/heic
+            - video/mp4
+            - video/quicktime
+            - audio/mpeg
+            - audio/mp4
+            - audio/ogg
+            - application/pdf
+            - text/plain
+            - application/zip
+            - application/vnd.openxmlformats-officedocument.wordprocessingml.document
+            - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+            - application/vnd.openxmlformats-officedocument.presentationml.presentation
+            - application/vnd.oasis.opendocument.text
+            - application/vnd.oasis.opendocument.spreadsheet
+            - application/octet-stream
+        sha256:
+          description: Condensat SHA-256 du chiffré, encodé en base64 standard (44 caractères), vérifié par S3 au téléversement.
+          type: string
+          minLength: 44
+          maxLength: 44
+          pattern: '^[A-Za-z0-9+/]{43}=$'
+    UploadHeaders:
+      title: UploadHeaders
+      description: En-têtes couverts par la signature, que le terminal doit envoyer à l'identique.
+      type: object
+      additionalProperties: false
+      required:
+        - Content-Length
+        - Content-Type
+        - x-amz-checksum-sha256
+        - If-None-Match
+        - x-amz-tagging
+        - x-amz-server-side-encryption
+      properties:
+        Content-Length:
+          type: string
+          maxLength: 9
+          pattern: '^[1-9][0-9]{0,8}$'
+        Content-Type:
+          type: string
+          const: application/octet-stream
+        x-amz-checksum-sha256:
+          type: string
+          maxLength: 44
+          pattern: '^[A-Za-z0-9+/]{43}=$'
+        If-None-Match:
+          type: string
+          const: '*'
+        x-amz-tagging:
+          type: string
+          const: state=pending
+        x-amz-server-side-encryption:
+          type: string
+          const: aws:kms
+    PresignedUrlResponse:
+      title: PresignedUrlResponse
+      type: object
+      additionalProperties: false
+      required:
+        - attachment_id
+        - upload_url
+        - method
+        - required_headers
+        - expires_at
+      properties:
+        attachment_id:
+          $ref: '#/components/schemas/Uuid7'
+        upload_url:
+          description: URL PUT signée, valable 300 s, à usage unique.
+          type: string
+          format: uri
+          maxLength: 2048
+          pattern: '^https://'
+        method:
+          type: string
+          const: PUT
+        required_headers:
+          $ref: '#/components/schemas/UploadHeaders'
+        expires_at:
+          type: string
+          format: date-time
+          maxLength: 35
+    DownloadUrlResponse:
+      title: DownloadUrlResponse
+      type: object
+      additionalProperties: false
+      required:
+        - attachment_id
+        - download_url
+        - expires_at
+      properties:
+        attachment_id:
+          $ref: '#/components/schemas/Uuid7'
+        download_url:
+          description: URL GET signée, valable 300 s.
+          type: string
+          format: uri
+          maxLength: 2048
+          pattern: '^https://'
+        expires_at:
+          type: string
+          format: date-time
+          maxLength: 35
+    RealtimeTokensRequest:
+      title: RealtimeTokensRequest
+      type: object
+      additionalProperties: false
+      required:
+        - conversation_ids
+      properties:
+        conversation_ids:
+          description: Conversations pour lesquelles un jeton de souscription est demandé ; tableau vide pour un simple renouvellement du jeton de connexion.
+          type: array
+          minItems: 0
+          maxItems: 100
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Uuid7'
+    Jwt:
+      title: Jwt
+      description: Jeton JWT au format JWS compact.
+      type: string
+      minLength: 1
+      maxLength: 4096
+      pattern: '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+    SubscriptionToken:
+      title: SubscriptionToken
+      type: object
+      additionalProperties: false
+      required:
+        - channel
+        - token
+        - expires_at
+      properties:
+        channel:
+          type: string
+          maxLength: 49
+          pattern: '^conversation:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        token:
+          $ref: '#/components/schemas/Jwt'
+        expires_at:
+          type: string
+          format: date-time
+          maxLength: 35
+    RealtimeTokensResponse:
+      title: RealtimeTokensResponse
+      type: object
+      additionalProperties: false
+      required:
+        - connection_token
+        - connection_expires_at
+        - personal_channel
+        - subscriptions
+      properties:
+        connection_token:
+          $ref: '#/components/schemas/Jwt'
+        connection_expires_at:
+          type: string
+          format: date-time
+          maxLength: 35
+        personal_channel:
+          description: Nom du canal personal:#{user_id} de l'utilisateur du jeton.
+          type: string
+          maxLength: 46
+          pattern: '^personal:#[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        subscriptions:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/SubscriptionToken'
+    ProblemDetails:
+      title: ProblemDetails
+      description: Erreur au format RFC 9457, sans détail d'implémentation interne.
+      type: object
+      additionalProperties: false
+      required:
+        - type
+        - title
+        - status
+      properties:
+        type:
+          description: Identifiant du type de problème.
+          type: string
+          format: uri
+          enum:
+            - https://api.messagerie.example/problems/validation-error
+            - https://api.messagerie.example/problems/invalid-cursor
+            - https://api.messagerie.example/problems/pointer-in-future
+            - https://api.messagerie.example/problems/unauthorized
+            - https://api.messagerie.example/problems/insufficient-scope
+            - https://api.messagerie.example/problems/not-found
+            - https://api.messagerie.example/problems/mls-epoch-stale
+            - https://api.messagerie.example/problems/mls-commit-conflict
+            - https://api.messagerie.example/problems/attachment-not-ready
+            - https://api.messagerie.example/problems/attachment-restoring
+            - https://api.messagerie.example/problems/cursor-expired
+            - https://api.messagerie.example/problems/content-too-large
+            - https://api.messagerie.example/problems/unsupported-media-type
+            - https://api.messagerie.example/problems/idempotency-key-mismatch
+            - https://api.messagerie.example/problems/rate-limited
+            - https://api.messagerie.example/problems/load-shedding
+            - https://api.messagerie.example/problems/service-unavailable
+        title:
+          type: string
+          maxLength: 200
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+          maxLength: 1000
+        instance:
+          type: string
+          format: uri-reference
+          maxLength: 500
+        trace_id:
+          description: Identifiant de trace W3C de la requête, pour le support.
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+        errors:
+          description: Détail des violations de schéma, pour le type validation-error.
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/ValidationIssue'
+    ValidationIssue:
+      title: ValidationIssue
+      type: object
+      additionalProperties: false
+      required:
+        - pointer
+        - detail
+      properties:
+        pointer:
+          description: Pointeur JSON (RFC 6901) vers l'élément invalide.
+          type: string
+          maxLength: 200
+        detail:
+          type: string
+          maxLength: 300

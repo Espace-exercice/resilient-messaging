@@ -7,7 +7,7 @@
 | Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [02 — Architectures couplées](02-architectures-couplees.md) |
 | Identifiants introduits | `DEC-16` à `DEC-22`, `FM-xx` (modes de défaillance) |
 
-Ce document spécifie le modèle de données, les identifiants et leur ordre, le stockage serveur et local, les cinématiques critiques et la matrice FMEA. Il s'appuie sur les composants des plans P1 à P4 décrits dans [02 — Architectures couplées](02-architectures-couplees.md). Les champs cités ici sont des champs logiques : leur forme exacte (types, formats, codes d'erreur) est fixée par les contrats `api/openapi.yaml` et `api/asyncapi.yaml` (prompt 3), qui reprendront à l'identique les noms du §3.4 de [CLAUDE.md](../CLAUDE.md).
+Ce document spécifie le modèle de données, les identifiants et leur ordre, le stockage serveur et local, les cinématiques critiques et la matrice FMEA. Il s'appuie sur les composants des plans P1 à P4 décrits dans [02 — Architectures couplées](02-architectures-couplees.md). Les champs cités ici sont des champs logiques : leur forme exacte (types, formats, codes d'erreur) est fixée par les contrats [api/openapi.yaml](../api/openapi.yaml) et [api/asyncapi.yaml](../api/asyncapi.yaml), qui reprennent à l'identique les noms du §3.4 de [CLAUDE.md](../CLAUDE.md).
 
 ## 1. Modèle conceptuel de données
 
@@ -240,7 +240,7 @@ Décision : la synchronisation lit une vue publiée par BC-03 sur les réplicas 
 | Partitions | 48 | 48 |
 | Réplication | Facteur 3, `min.insync.replicas=2` | Facteur 3, `min.insync.replicas=2` |
 | Rétention | 7 jours (H-11), suppression à échéance | 7 jours (H-11), suppression à échéance |
-| Taille maximale d'un enregistrement | 64 Kio pour un message applicatif MLS ; 1 Mio pour un message de gestion de groupe MLS (Commit, Welcome) | 4 Kio |
+| Taille maximale d'un enregistrement | Chiffré MLS de 64 Kio pour un message applicatif, de 1 Mio pour un message de gestion de groupe (Commit, Welcome), avant encodage base64url ; `max.message.bytes` de 1,5 Mio, qui couvre les 1 398 102 caractères encodés et les métadonnées | 4 Kio, contrôlés par le producteur |
 | Horodatage | `CreateTime` égal à l'horodatage du `msg_id` ; borne de 5 s (DEC-16) | `CreateTime` ; borne de 5 s |
 | En-têtes | `traceparent` (W3C), version du schéma | `traceparent` (W3C), version du schéma |
 

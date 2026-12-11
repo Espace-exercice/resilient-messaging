@@ -135,7 +135,7 @@ flowchart LR
 Points structurants de la carte :
 
 - BC-02 et BC-05 sont en partenariat : l'ajout d'un membre exige à la fois une décision d'appartenance (BC-02) et un Commit MLS consommant un KeyPackage (BC-05). L'ordre de ces deux opérations est fixé dans [03 — Données et flux](03-donnees-et-flux.md).
-- Le seul langage publié entre contextes cœur est celui des événements `NewMessage`, `DeliveryAck`, `ReadPointer` et `StatusUpdate`, formalisé par le contrat AsyncAPI (prompt 3). Aucun contexte ne lit la base d'un autre, à une exception près : BC-03 publie pour `sync-api` une vue en lecture seule, versionnée comme un contrat (DEC-22 dans [03 — Données et flux](03-donnees-et-flux.md)).
+- Le seul langage publié entre contextes cœur est celui des événements `NewMessage`, `DeliveryAck`, `ReadPointer` et `StatusUpdate`, formalisé par le contrat [AsyncAPI](../api/asyncapi.yaml). Aucun contexte ne lit la base d'un autre, à une exception près : BC-03 publie pour `sync-api` une vue en lecture seule, versionnée comme un contrat (DEC-22 dans [03 — Données et flux](03-donnees-et-flux.md)).
 - BC-03 et BC-04 consultent l'appartenance via l'API interne de BC-02, avec un cache Redis invalidé explicitement par BC-02 à chaque changement de membres.
 
 ### DEC-01 — Un service déployable par responsabilité, données privées par contexte
