@@ -2,10 +2,10 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Livré (prompt 1), révisé (prompt 2 : arbitrages de résilience) |
+| Statut | Livré (prompt 1), révisé (prompt 2 : arbitrages de résilience ; prompt 4 : jetons temps réel, limitation de débit, clés de signature) |
 | Référentiel | [CLAUDE.md](../CLAUDE.md) |
-| Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [03 — Données et flux](03-donnees-et-flux.md) |
-| Identifiants introduits | `DEC-03` à `DEC-15`, `F-xx` (flux autorisés), `FX-xx` (flux interdits) |
+| Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [03 — Données et flux](03-donnees-et-flux.md), [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md), [ADR-002](../adr/002-centrifugo-vs-custom-ws.md), [ADR-003](../adr/003-segregation-vpn-wireguard-bastion-suricata.md) |
+| Identifiants introduits | `DEC-03` à `DEC-15`, `DEC-23`, `DEC-24`, `F-xx` (flux autorisés), `FX-xx` (flux interdits) |
 
 Ce document décrit l'assemblage des composants. Il s'appuie sur les hypothèses `H-xx` et les exigences `NFR-xxx-xx` de [01 — Cadrage et NFR](01-cadrage-et-nfr.md). Le modèle de données, le partitionnement et les séquences détaillées relèvent de [03 — Données et flux](03-donnees-et-flux.md) ; les contrats d'interface relèvent de [api/openapi.yaml](../api/openapi.yaml) et [api/asyncapi.yaml](../api/asyncapi.yaml).
 
@@ -159,7 +159,7 @@ flowchart LR
 Séquence d'accès :
 
 1. Le poste d'administration présente son certificat de terminal au portail d'enrôlement. Le portail est servi par la chaîne edge sur un nom d'hôte dédié qui exige l'authentification mutuelle TLS : sans certificat valide, la poignée de main échoue et aucune surface applicative n'est atteinte. L'opérateur s'authentifie ensuite par MFA WebAuthn sur le royaume Keycloak `ops`.
-2. Le portail enregistre une clé publique WireGuard éphémère générée sur le poste, valable 8 h (une vacation d'exploitation), et la pousse sur la passerelle.
+2. Le portail enregistre une clé publique WireGuard éphémère générée sur le poste, valable 8 h (une vacation d'exploitation). Les passerelles la reçoivent par un flux qu'elles ouvrent elles-mêmes vers le portail (F-36), aucun flux n'étant initié vers elles (FX-06).
 3. Le poste établit le tunnel WireGuard. La passerelle ne répond à aucun paquet non authentifié et reste invisible aux balayages.
 4. Le tunnel ne donne accès qu'au port SSH du Bastion, à travers Suricata en coupure.
 5. Depuis le Bastion, et uniquement depuis lui, l'opérateur atteint les consoles et API d'administration. Chaque session est enregistrée et exportée vers le journal WORM.
@@ -187,7 +187,7 @@ Les filtres s'exécutent dans cet ordre ; une requête rejetée par un filtre n'
 | 2 | WAF Coraza, règles OWASP CRS | Inspection des en-têtes, de l'URI, des paramètres et de la structure JSON. Les champs portant du chiffré MLS sont exclus de l'inspection : leur contenu est opaque et générerait des faux positifs sans bénéfice |
 | 3 | Limitation de débit locale | Par adresse IP source, avant toute authentification |
 | 4 | `ext_authz` vers OPA | Vérification du jeton, de la preuve DPoP et du contexte (§5.4) |
-| 5 | Limitation de débit globale | Par utilisateur et par terminal, compteurs dans Redis ; en-têtes `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` et `Retry-After` normalisés selon le référentiel |
+| 5 | Limitation de débit globale | Par terminal et par utilisateur, cumulativement, compteurs partagés dans ElastiCache (§4.7, DEC-24) ; en-têtes `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` et `Retry-After` normalisés selon le référentiel |
 | 6 | Routage | `/v1/*` vers les services, WebSocket vers Centrifugo, chemins du royaume `public` vers Keycloak |
 
 L'adresse IP source du terminal doit être préservée jusqu'à Envoy pour les filtres 1 et 3. Le mécanisme (préservation native de Global Accelerator ou PROXY protocol v2 sur le NLB) est validé par test en phase 1, en particulier pour le trafic QUIC sur UDP.
@@ -200,7 +200,7 @@ Décision : le trafic d'API et de WebSocket du plan Public suit la chaîne Route
 | --- | --- |
 | Latence | L'entrée sur le réseau AWS se fait au point de présence le plus proche, ce qui réduit la gigue du segment L1. La terminaison TLS a lieu une seule fois, dans Envoy, ce qui laisse 10 ms au segment L2. |
 | Sécurité | Shield Standard couvre les attaques volumétriques L3 et L4 sur les adresses anycast ; la surface exposée se limite à TCP 443 et UDP 443 (NFR-SEC-05). La bascule régionale ne dépend pas des caches DNS. |
-| FinOps | Une facturation à la requête deviendrait le premier poste de dépense. Au tarif public d'AWS WAF de 0,6 $ par million de requêtes, 20 000 req/s (H-16) maintenues tout le mois coûteraient 0,6 × 20 000 × 2,6 × 10⁶ s / 10⁶ ≈ 31 000 $ ; avec le rapport pic/moyenne de 6 retenu en H-07, la dépense reste d'environ 5 200 $ par mois, soit plus du tiers du budget, avant tout coût de CDN. Le WAF embarqué ne coûte que du calcul Graviton. |
+| FinOps | Une facturation à la requête deviendrait le premier poste de dépense. Au tarif public d'AWS WAF de 0,6 $ par million de requêtes, 21 000 req/s (H-16) maintenues tout le mois coûteraient 0,6 × 21 000 × 2,6 × 10⁶ s / 10⁶ ≈ 32 800 $ ; avec le rapport pic/moyenne de 6 retenu en H-07, la dépense reste d'environ 5 500 $ par mois, soit plus du tiers du budget, avant tout coût de CDN. Le WAF embarqué ne coûte que du calcul Graviton. |
 | Complexité d'implémentation | La chaîne de règles WAF et la terminaison TLS sont à exploiter en propre (mise à jour des règles CRS, renouvellement des certificats par cert-manager). Ce coût est accepté en contrepartie de la maîtrise de HTTP/3 de bout en bout. |
 
 Alternatives écartées : CloudFront avec AWS WAF (HTTP/3 terminé au CDN, coût à la requête) ; Application Load Balancer (pas de HTTP/3 ni de compatibilité avec la répartition Maglev en aval).
@@ -258,11 +258,11 @@ Un WAF embarqué dans Envoy n'est pas équivalent par construction à un WAF man
 | --- | --- | --- | --- | --- |
 | Protection OWASP Top 10 | Groupes de règles managés : jeu de base, entrées malveillantes connues, injection SQL | Coraza avec OWASP CRS 4, niveau de paranoïa 2 sur les routes d'API ; exclusions limitées aux champs portant du chiffré MLS ; validation des requêtes contre le schéma OpenAPI (types, tailles, champs inconnus refusés) ; autorisation objet dans les services (DEC-06) | Couverture équivalente pour les injections et les entrées malformées ; meilleure sur le respect du contrat grâce à la validation de schéma | Tests dynamiques et jeu de charges OWASP rejoué à chaque version des règles |
 | Attaques automatisées | Contrôle des robots, listes de réputation d'adresses IP gérées par AWS, défis CAPTCHA | Listes de réputation publiques importées et rafraîchies toutes les heures ; règles CRS de détection des outils de balayage ; toute route `/v1/*` exige un jeton lié à une clé DPoP, donc un compte et un terminal enregistrés ; détection de force brute et défi anti-automate sur les parcours de connexion et d'inscription Keycloak | Pas d'empreinte comportementale du navigateur équivalente au contrôle des robots managé ; compensé par l'authentification obligatoire et liée au terminal | Campagne semestrielle d'automates : bourrage d'identifiants, énumération de comptes |
-| Limitation de débit | Règles de débit par adresse IP ou par clé agrégée | Trois étages : nouvelles connexions par écouteur, débit par adresse IP avant authentification, débit par utilisateur et par terminal après authentification (§4.2) ; en-têtes `RateLimit-*` et `Retry-After` | Équivalent, avec une granularité par terminal que la référence n'offre pas | NFR-SEC-11 ; tests de charge ciblés |
+| Limitation de débit | Règles de débit par adresse IP ou par clé agrégée | Trois étages : nouvelles connexions par écouteur, débit par adresse IP avant authentification, débit par terminal et par utilisateur après authentification (§4.7, DEC-24) ; en-têtes `RateLimit-*` et `Retry-After` | Équivalent, avec une granularité par terminal que la référence n'offre pas | NFR-SEC-11 ; tests de charge ciblés |
 | Attaques applicatives | Règles sur les corps surdimensionnés et les en-têtes anormaux, inspection du corps bornée en taille | Tailles maximales par route issues du contrat OpenAPI ; rejet des méthodes et en-têtes hors contrat ; délais de réception des en-têtes et du corps contre les attaques lentes ; gestionnaire de surcharge d'Envoy | Équivalent ; les attaques lentes sont mieux couvertes par les délais d'Envoy | Tests de robustesse par génération de requêtes à partir du contrat |
 | Mise à jour des règles | Mise à jour continue par AWS, sans action de l'exploitant | Version CRS épinglée dans le dépôt ; veille hebdomadaire des publications ; déploiement progressif (détection sur un pod canari, puis blocage) ; patch virtuel d'urgence par règle propre | La charge passe à l'équipe d'exploitation ; délais encadrés par NFR-SEC-12 | NFR-SEC-12 |
 | Observabilité et traçabilité | Journaux complets, échantillons de requêtes, métriques par règle | Journal d'audit Coraza (règle, gravité, extrait de requête expurgé de tout jeton) exporté par OpenTelemetry vers Loki ; métriques par règle dans ClickHouse ; corrélation par `traceparent` ; alerte sur variation brutale du taux de blocage | Équivalent | Contrôle mensuel des journaux ; NFR-OBS-01 |
-| Résistance aux attaques volumétriques | AWS Shield et capacité d'absorption du CDN en périphérie | L3 et L4 : AWS Shield Standard sur les adresses Global Accelerator, absorption par le réseau AWS. L7 : limitation de débit, gestionnaire de surcharge et autoscaling des pods Envoy, dans la limite de la capacité installée | Écart réel : une inondation HTTP distribuée qui dépasse la capacité de la flotte Envoy n'est pas absorbée en périphérie. Traitement par PO-06 : AWS Shield Advanced, chemin de repli pré-provisionné CloudFront et AWS WAF | Exercice de charge applicative ; arbitrage chiffré au prompt 4 |
+| Résistance aux attaques volumétriques | AWS Shield et capacité d'absorption du CDN en périphérie | L3 et L4 : AWS Shield Standard sur les adresses Global Accelerator, absorption par le réseau AWS. L7 : limitation de débit, gestionnaire de surcharge et autoscaling des pods Envoy, dans la limite de la capacité installée | Écart réel : une inondation HTTP distribuée qui dépasse la capacité de la flotte Envoy n'est pas absorbée en périphérie. Traitement par DEC-25 ([04](04-securite-mitre-finops.md), §4.1) : chemin de repli pré-provisionné CloudFront et AWS WAF ; AWS Shield Advanced non retenu | Exercice semestriel d'activation du chemin de repli |
 
 ### 4.6 Absence de CDN sur le chemin d'API
 
@@ -285,13 +285,41 @@ Décision : les ressources statiques du client web (HTML, JavaScript, CSS, modul
 | FinOps | Volume faible : au plus un chargement par terminal et par jour, soit 500 000 DAU × 1,5 = 750 000 chargements, majoritairement servis par le cache du Service Worker. |
 | Complexité d'implémentation | Usage standard de CloudFront ; la chaîne de déploiement publie des fichiers versionnés et invalide le seul document d'entrée. |
 
+### 4.7 Limitation de débit à deux niveaux
+
+Les quotas sont des hypothèses de capacité (H-18 à H-24 dans [01 — Cadrage et NFR](01-cadrage-et-nfr.md), §2.2) ; les règles ci-dessous s'appliquent quelles que soient leurs valeurs (NFR-SEC-11, NFR-SEC-13, NFR-SEC-14).
+
+| Sujet | Mise en œuvre |
+| --- | --- |
+| Point d'application | Filtre de limitation globale d'Envoy (filtre 5 du §4.2), placé après `ext_authz` : il n'évalue que des requêtes authentifiées. OPA transmet à Envoy, sous forme de métadonnées dynamiques, le `user_id` et le `device_id` du jeton vérifié ; aucun en-tête fourni par le client n'entre dans une clé de compteur. |
+| Descripteurs | Deux descripteurs par requête, évalués ensemble : (opération, `device_id`) pour le quota du terminal, (opération, `user_id`) pour le plafond de l'utilisateur. La requête est refusée si l'un des deux dépasse sa limite ; un refus n'incrémente pas l'autre compteur au-delà de sa limite. |
+| Compteurs | Service de limitation de débit d'Envoy, 3 réplicas sur les nœuds edge (un par AZ), adossé au cluster ElastiCache (§6.3.3), dans un espace de clés dédié. Fenêtre fixe de 60 s, incrément atomique et expiration posés en une seule opération : chaque clé est portée par un seul shard, donc un compteur unique pour toutes les instances Envoy des trois AZ. |
+| Cohérence | Les compteurs n'étant ni répliqués par instance ni agrégés a posteriori, le seul dépassement possible provient des requêtes concurrentes d'une même clé au moment du franchissement de la limite, borné par le nombre de pods Envoy, très inférieur à 1 % des limites de H-18 à H-24 (NFR-SEC-13). Le coût d'un aller-retour intra-régional est inférieur à 1 ms et reste dans la marge des segments L2 et L3. |
+| Réponse | `429` au format RFC 9457 (type `rate-limited`), `Retry-After` égal au délai restant avant la réinitialisation du compteur dépassé ; `RateLimit-Limit`, `RateLimit-Remaining` et `RateLimit-Reset` décrivent le descripteur dont le rapport entre requêtes restantes et limite est le plus faible. Le délestage N2 et N3 (§4.4) répond aussi en `429`, avec le type `load-shedding`. |
+| Reprise côté terminal | NFR-SEC-14 : attente de `Retry-After` augmentée d'une gigue de 0 à 20 %, qui désynchronise les terminaux à l'échéance des fenêtres fixes ; file d'émission conservée ; pointeurs regroupés. |
+| Mode dégradé | Si ElastiCache ou le service de limitation ne répond pas sous 20 ms, Envoy laisse passer la requête (`failure_mode_deny: false`) et applique des seaux locaux par pod à 50 % des quotas, pour le terminal comme pour l'utilisateur. Les requêtes d'un terminal empruntant une même connexion, donc un même pod, le quota par terminal reste approché ; le plafond par utilisateur ne l'est plus qu'au nombre de pods près, ce qui est accepté pour la durée d'une bascule ElastiCache (60 s au plus, S-05), l'admission globale restant bornée par le délestage N3. Alerte à l'entrée et à la sortie du mode dégradé. |
+| Reprise régionale | Compteurs non répliqués : ils repartent de zéro à Francfort après une bascule, sans incidence sur la sûreté. |
+
+### DEC-24 — Limitation de débit à deux niveaux, compteurs partagés et identité issue du jeton
+
+Décision : chaque opération est limitée à la fois par terminal et par utilisateur, sur des compteurs uniques par clé, partagés par toutes les instances Envoy des trois AZ, et dont les clés proviennent exclusivement du jeton vérifié par OPA.
+
+| Axe | Justification |
+| --- | --- |
+| Latence | Un appel au service de limitation par requête authentifiée, inférieur à 1 ms dans la région ; en cas de lenteur au-delà de 20 ms, le mode dégradé local évite que la limitation ne dégrade le budget de latence. |
+| Sécurité | Le plafond par utilisateur interdit de contourner le quota en multipliant les terminaux, et le quota par terminal isole un terminal défaillant sans pénaliser les autres terminaux de l'utilisateur. Des clés issues du jeton empêchent l'usurpation d'un compteur tiers (OWASP API4 et API6). |
+| FinOps | Deux opérations ElastiCache par requête, soit 42 000 opérations/s au pic (2 × 21 000 req/s, H-16), absorbées par le cluster existant sans nœud supplémentaire. |
+| Complexité d'implémentation | Service de limitation fourni par le projet Envoy, configuration déclarative des descripteurs ; la normalisation des en-têtes sur le descripteur le plus contraint et les seaux locaux du mode dégradé sont à configurer et à tester (phase 2). |
+
+Alternatives écartées : compteurs locaux par pod (quota multiplié par le nombre de pods, incohérence entre AZ) ; limitation par terminal seule (contournement par multiplication des terminaux) ; limitation par adresse IP après authentification (pénalise les réseaux partagés et les opérateurs mobiles à traduction d'adresses).
+
 ## 5. P2 — Authentification, chiffrement et ségrégation
 
 ### 5.1 Domaines de confiance
 
 | Domaine | Ce qui est authentifié | Mécanisme | Ancre de confiance |
 | --- | --- | --- | --- |
-| Utilisateur et terminal | La personne et le terminal qu'elle utilise | OAuth 2.1 + PKCE, jeton d'accès lié par DPoP | Keycloak, clés de signature dans KMS |
+| Utilisateur et terminal | La personne et le terminal qu'elle utilise | OAuth 2.1 + PKCE, jeton d'accès lié par DPoP | Keycloak, clés de signature conservées dans Secrets Manager sous une clé KMS (DEC-27) |
 | Charge de travail | Le service qui émet ou reçoit un appel interne | mTLS avec SVID X.509 SPIFFE | Autorité SPIRE, clé de signature dans KMS |
 | Données au repos | L'accès aux volumes, objets et sauvegardes | Chiffrement par enveloppe | AWS KMS, HSM FIPS 140-3 niveau 3 |
 | Contenu des messages | L'émetteur et les membres légitimes d'une conversation | MLS (RFC 9420) | Credentials MLS des terminaux, validés par `mls-directory` |
@@ -360,7 +388,8 @@ Alternatives écartées : mode ambient d'Istio (autorité de certification propr
 | Volumes EBS PostgreSQL, Kafka, etcd | Une clé par cluster de données | AES-256, chiffrement EBS géré par KMS |
 | Compartiment S3 des pièces jointes | Clé dédiée | SSE-KMS, AES-256-GCM (en plus du chiffrement de bout en bout par le terminal) |
 | Compartiment S3 Object Lock du journal d'audit | Clé dédiée dans le compte de journalisation | SSE-KMS, AES-256-GCM |
-| Autorité SPIRE, signature des jetons Keycloak, DNSSEC | Clés de signature asymétriques non exportables | ECDSA P-256 |
+| Autorité SPIRE, DNSSEC | Clés de signature asymétriques non exportables | ECDSA P-256 |
+| Signature des jetons Keycloak et des jetons Centrifugo | Aucune signature par KMS, incompatible avec 1 000 signatures/s au pic : clés générées hors KMS et conservées dans Secrets Manager sous une clé KMS dédiée (DEC-27 dans [04](04-securite-mitre-finops.md)) | ECDSA P-256 |
 | Secrets applicatifs | Clé dédiée | Chiffrement des secrets Kubernetes au repos |
 
 Toutes les clés symétriques bénéficient de la rotation annuelle automatique de KMS. Les appels à KMS passent par un point de terminaison VPC.
@@ -369,12 +398,12 @@ Toutes les clés symétriques bénéficient de la rotation annuelle automatique 
 
 - Passerelle WireGuard : deux instances Graviton dans deux AZ, seul composant du plan Privé joignable depuis Internet (UDP 51820). WireGuard n'authentifie que par clés publiques ; l'exigence d'authentification par certificat et MFA est donc portée par le portail d'enrôlement, qui délivre des clés de pair éphémères de 8 h (§3.3).
 - Bastion durci : système configuré selon le guide de l'ANSSI pour GNU/Linux au niveau renforcé et selon les recommandations de l'ANSSI relatives à l'administration sécurisée des systèmes d'information. Aucune sortie vers Internet, comptes nominatifs à privilèges temporaires, enregistrement intégral des sessions SSH et `kubectl`, export des enregistrements vers le journal WORM.
-- Suricata : en coupure (mode IPS) sur les interfaces d'entrée et de sortie du Bastion ; jeux de règles publics et règles propres (balayage latéral, tunnel SSH détourné, exfiltration) ; blocage pour les signatures de haute confiance, alerte pour les autres ; événements transmis à P4.
+- Suricata : en coupure (mode IPS) sur les interfaces d'entrée et de sortie du Bastion ; jeux de règles publics et règles propres (balayage latéral, tunnel SSH détourné, exfiltration) ; blocage pour les signatures de haute confiance, alerte pour les autres ; événements transmis à P4. Une signature de haute confiance déclenche aussi la révocation automatique du pair WireGuard d'origine en 5 s au plus (F-37, [04](04-securite-mitre-finops.md), §3.8).
 - Bris de glace : un compte d'urgence par environnement, scellé, dont l'usage déclenche une alerte immédiate et exige une double validation.
 
 ### DEC-08 — WireGuard à clés éphémères et Bastion inspecté par Suricata
 
-Décision : l'accès d'exploitation enchaîne un portail d'enrôlement sous mTLS et MFA, un tunnel WireGuard à clé éphémère limité au port SSH du Bastion, puis un Bastion durci inspecté en coupure par Suricata. Cette décision sera formalisée par `adr/003-segregation-vpn-wireguard-bastion-suricata.md` (prompt 4).
+Décision : l'accès d'exploitation enchaîne un portail d'enrôlement sous mTLS et MFA, un tunnel WireGuard à clé éphémère limité au port SSH du Bastion, puis un Bastion durci inspecté en coupure par Suricata. Elle est formalisée par [ADR-003](../adr/003-segregation-vpn-wireguard-bastion-suricata.md).
 
 | Axe | Justification |
 | --- | --- |
@@ -414,9 +443,34 @@ Pièces jointes (décision actée n° 9) : `attachments-api` contrôle la taille
 | `personal:#{user_id}` | Événements propres à l'utilisateur, dont `ReadPointer` pour la synchronisation entre ses terminaux et `StatusUpdate` de durabilité de ses pièces jointes | Le séparateur `#` active la restriction native de Centrifugo : seul l'utilisateur dont l'identifiant figure après `#` peut s'abonner |
 | `conversation:{conversation_id}` | `NewMessage`, `StatusUpdate` | Jeton de souscription signé, émis par `sync-api` après contrôle d'appartenance ; désabonnement forcé par l'API serveur lors du retrait d'un membre |
 
+Les jetons de connexion et de souscription sont émis par `POST /v1/realtime/tokens`. Centrifugo ne les vérifie qu'à l'établissement de la connexion ou de la souscription, alors qu'une connexion peut durer plusieurs heures : leur usage sur une connexion établie obéit aux règles suivantes (vigilance du §3.4 de [CLAUDE.md](../CLAUDE.md)).
+
+| Sujet | Règle |
+| --- | --- |
+| Durée de vie | 300 s pour le jeton de connexion comme pour les jetons de souscription, alignée sur le jeton d'accès (NFR-SEC-03). La revendication `exp` est obligatoire ; Centrifugo refuse un jeton qui en est dépourvu. |
+| Renouvellement sur une connexion établie | Centrifugo exige un nouveau jeton avant `exp`, pour la connexion comme pour chaque souscription, et ferme la connexion ou la souscription à défaut. Le Sync Engine renouvelle 60 s avant l'échéance, par un seul appel à `POST /v1/realtime/tokens` qui couvre la connexion et toutes ses souscriptions (100 au plus par appel), soit 150 000 / 300 s = 500 req/s au pic (H-16, H-24). |
+| Conditions du renouvellement | Jeton d'accès valide, terminal enregistré et non révoqué, utilisateur toujours membre de chaque conversation demandée. Une conversation quittée n'obtient plus de jeton : sa souscription prend fin à l'échéance au plus tard. |
+| Révocation active | Retrait d'un membre : `conversation-api` demande à Centrifugo, par l'API serveur, le désabonnement de l'utilisateur du canal concerné. Révocation d'un terminal ou d'un compte : `device-registry` demande la déconnexion des connexions de l'utilisateur, avec un code qui interdit la reconnexion automatique ; les autres terminaux de l'utilisateur se reconnectent avec un jeton neuf, que le terminal révoqué ne peut plus obtenir. Ces appels partent d'une file persistante du service émetteur et sont réessayés jusqu'à leur succès. |
+| Borne en cas d'échec | Si Centrifugo est injoignable, la révocation reste effective au plus tard à l'échéance du jeton en cours, soit 300 s, puisque son renouvellement est refusé. La révocation ne dépend donc jamais de la seule expiration, mais l'expiration la borne. |
+| Liaison au terminal | Les jetons portent l'utilisateur (`sub`) et le terminal ; ils ne sont pas liés par DPoP, faute de pouvoir joindre une preuve à l'établissement d'un WebSocket. Un jeton dérobé n'ouvre que 300 s de réception de contenus chiffrés par MLS, illisibles sans l'état MLS du terminal. |
+| Signature | ECDSA P-256 par `sync-api` ; clé privée dans Secrets Manager, clé publique configurée dans Centrifugo ; rotation trimestrielle, avec deux clés publiques acceptées pendant le recouvrement (DEC-27). |
+
+### DEC-23 — Jetons temps réel de 300 s, renouvelés en un appel, révocation active par l'API serveur
+
+Décision : les jetons Centrifugo expirent après 300 s, sont renouvelés sur la connexion établie par un appel groupé à `POST /v1/realtime/tokens`, et sont révoqués activement par l'API serveur de Centrifugo, leur expiration ne servant que de borne.
+
+| Axe | Justification |
+| --- | --- |
+| Latence | Le renouvellement a lieu 60 s avant l'échéance, hors du chemin de réception, sans fermeture de la connexion ni perte de position dans l'historique. |
+| Sécurité | Fenêtre d'exposition d'un jeton dérobé limitée à 300 s ; retrait d'un membre et révocation d'un terminal effectifs dès l'appel à l'API serveur, et au plus tard en 300 s si cet appel échoue. |
+| FinOps | 500 req/s, soit 2,4 % des requêtes au pic (H-16) ; un renouvellement par souscription multiplierait ce volume par le nombre de conversations suivies. |
+| Complexité d'implémentation | Les rappels de renouvellement du SDK Centrifugo, un par connexion et un par souscription, sont servis par le Sync Engine depuis une même réponse groupée ; les appels de révocation passent par une file persistante dans `conversation-api` et `device-registry`. |
+
+Alternatives écartées : jetons sans expiration (révocation dépendant entièrement de l'API serveur, sans borne en cas d'échec) ; jetons d'une heure (fenêtre d'exposition multipliée par 12) ; renouvellement individuel de chaque souscription (volume multiplié par le nombre de conversations) ; proxy de connexion Centrifugo appelant le backend à chaque connexion (charge déplacée sans réduire la fenêtre d'exposition).
+
 ### DEC-09 — Centrifugo en réception seule, moteur Redis
 
-Décision : Centrifugo est la passerelle WebSocket (RFC 6455). La publication par les clients est désactivée sur tous les espaces de noms : les terminaux envoient exclusivement par `POST /v1/messages` (décision actée n° 2). `fanout-worker` publie par l'API serveur gRPC de Centrifugo ; `attachments-api` n'y publie que les événements de durabilité des pièces jointes, sur `personal:#{user_id}`. Le moteur Redis assure la diffusion entre nœuds Centrifugo et conserve un historique de 120 s et de 100 publications au plus par canal, aligné sur la borne `limit` ≤ 100 de `GET /v1/sync`. Cette décision sera formalisée par `adr/002-centrifugo-vs-custom-ws.md` (prompt 4).
+Décision : Centrifugo est la passerelle WebSocket (RFC 6455). La publication par les clients est désactivée sur tous les espaces de noms : les terminaux envoient exclusivement par `POST /v1/messages` (décision actée n° 2). `fanout-worker` publie par l'API serveur gRPC de Centrifugo ; `attachments-api` n'y publie que les événements de durabilité des pièces jointes, sur `personal:#{user_id}`. Le moteur Redis assure la diffusion entre nœuds Centrifugo et conserve un historique de 120 s et de 100 publications au plus par canal, aligné sur la borne `limit` ≤ 100 de `GET /v1/sync`. Elle est formalisée par [ADR-002](../adr/002-centrifugo-vs-custom-ws.md).
 
 | Axe | Justification |
 | --- | --- |
@@ -511,7 +565,7 @@ Comportement explicite en cas de bascule ou de perte :
 | --- | --- | --- |
 | Idempotence, voie rapide | Clés des dernières secondes perdues | `messaging-api` poursuit sans voie rapide ; un doublon éventuel est éliminé par `messaging-writer` et par la règle de convergence du client (DEC-18) |
 | Cache d'appartenance | Absent | Appel direct à `conversation-api` avec plafond de concurrence et disjoncteur ; refus 503 avec `Retry-After` en cas de saturation, jamais d'autorisation par défaut |
-| Limitation de débit globale | Compteurs remis à zéro | Repli sur les limites locales d'Envoy, abaissées pendant l'incident |
+| Limitation de débit globale | Compteurs remis à zéro | Repli sur des seaux locaux par pod Envoy à 50 % des quotas (§4.7, DEC-24) ; admission globale bornée par le délestage N3 |
 | Nonces DPoP | Nonces inconnus | Réponse 401 avec un nouveau `DPoP-Nonce`, que le client rejoue une fois |
 | Moteur Centrifugo | Diffusion entre nœuds interrompue | `fanout-worker` réessaie sur une file bornée ; les terminaux sans reprise possible passent par `GET /v1/sync` |
 | Historique Centrifugo | Perdu | Reprise refusée au terminal, resynchronisation par `GET /v1/sync` |
@@ -674,6 +728,8 @@ Tout flux absent de ce tableau est refusé par défaut (groupes de sécurité, p
 | F-33 | Notifications d'événements S3 | `attachments-api`, via une file d'attente | TCP 443 via point de terminaison VPC | Interne | IAM | Confirmation de téléversement et de réplication des pièces jointes |
 | F-34 | `messaging-api` | `attachments-api`, `mls-directory` | TCP 8443 | Interne | mTLS SPIFFE | Contrôle des pièces jointes référencées ; sérialisation des Commits MLS |
 | F-35 | `attachments-api` | Centrifugo | gRPC 10000 | Interne | mTLS SPIFFE | Événements de durabilité des pièces jointes sur `personal:#{user_id}` |
+| F-36 | Passerelle WireGuard | Portail d'enrôlement | TCP 8443, flux gRPC ouvert par la passerelle | Privé | mTLS, certificat d'instance de la passerelle | Réception des clés de pair accordées et révoquées |
+| F-37 | Bastion (répondeur Suricata) | Portail d'enrôlement | TCP 8443 | Privé | mTLS, certificat d'instance du Bastion, droit limité à la révocation | Révocation automatique d'un pair WireGuard sur alerte Suricata ([04](04-securite-mitre-finops.md), §3.8) |
 
 ### 9.2 Flux explicitement interdits
 
@@ -715,6 +771,12 @@ Tout flux absent de ce tableau est refusé par défaut (groupes de sécurité, p
 | DEC-20 | Hiérarchie de clés du stockage local | [03 — Données et flux](03-donnees-et-flux.md) |
 | DEC-21 | Durabilité couplée d'un message et de ses pièces jointes | [03 — Données et flux](03-donnees-et-flux.md) |
 | DEC-22 | Synchronisation servie par les réplicas à travers une vue publiée | [03 — Données et flux](03-donnees-et-flux.md) |
+| DEC-23 | Jetons temps réel de 300 s, renouvelés en un appel, révocation active par l'API serveur | Ce document, §6 |
+| DEC-24 | Limitation de débit à deux niveaux, compteurs partagés et identité issue du jeton | Ce document, §4 |
+| DEC-25 | Protection volumétrique L7 par Shield Standard et chemin de repli pré-provisionné | [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md) |
+| DEC-26 | Pas de réservation de capacité permanente en région de reprise | [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md) |
+| DEC-27 | Clés de signature des jetons hors KMS, protégées par une clé KMS | [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md) |
+| DEC-28 | Politique d'engagement et d'optimisation du socle d'infrastructure | [04 — Sécurité, MITRE ATT&CK et FinOps](04-securite-mitre-finops.md) |
 
 ## 11. Reprise régionale (pilot light)
 
@@ -741,7 +803,7 @@ Ce paragraphe formalise DEC-02 : région primaire `eu-west-3` (Paris), région d
 | --- | --- | --- |
 | Réseau | VPC sur 3 AZ, points de terminaison VPC, passerelles NAT | Inchangé |
 | EKS | Plan de contrôle et groupe de nœuds système : Cilium, SPIRE, KEDA, opérateurs Strimzi et Patroni, cert-manager, contrôleur GitOps | Groupes de nœuds edge, applicatifs et données étendus par Karpenter |
-| Kafka | 3 brokers recevant MirrorMaker 2, dimensionnés pour le débit nominal (5 Mo/s ne justifie pas une taille réduite) | Topics ouverts à l'écriture |
+| Kafka | 3 brokers recevant MirrorMaker 2, dimensionnés pour le débit nominal ; rétention locale de 24 h, le standby PostgreSQL ne présentant qu'un retard inférieur à la seconde (DEC-28) | Topics ouverts à l'écriture, rétention rétablie à 7 jours (H-11), volumes étendus à chaud |
 | PostgreSQL | Standby cluster Patroni, 2 membres sur 2 AZ, etcd à 3 membres | Promotion, ajout d'un troisième membre, réplication synchrone stricte |
 | Redis | Cluster ElastiCache réduit | Extension en ligne ; dans l'intervalle, modes dégradés du §6.3.3 |
 | Services, Envoy, OPA, Centrifugo, Keycloak | Aucun réplica ; images présentes et manifestes synchronisés | Démarrés par la superposition GitOps de bascule |
@@ -757,7 +819,7 @@ Ce paragraphe formalise DEC-02 : région primaire `eu-west-3` (Paris), région d
 - Karpenter dispose de pools de nœuds multi-familles Graviton, pour ne pas dépendre de la disponibilité d'un seul type d'instance. Les nœuds sont créés par vagues : edge et Centrifugo d'abord, puis API, puis consommateurs.
 - Les images sont tirées du registre ECR local ; leur taille est surveillée pour que le démarrage d'un pod reste inférieur à 1 min sur un nœud neuf.
 - Pendant la montée en charge, le niveau de délestage N3 plafonne l'admission à la capacité disponible ; la reconnexion de 150 000 terminaux prend 30 s au plafond de 5 000 connexions/s (§4.3).
-- Risque résiduel : une pénurie de capacité EC2 Graviton dans la région de reprise, en cas de bascule simultanée d'autres clients AWS. Une réservation de capacité pour la part critique (edge, Centrifugo) est à arbitrer au prompt 4 (PO-07).
+- Risque résiduel : une pénurie de capacité EC2 Graviton dans la région de reprise, en cas de bascule simultanée d'autres clients AWS. Arbitrage DEC-26 ([04](04-securite-mitre-finops.md), §4.2) : pas de réservation permanente ; une réservation de capacité à la demande est demandée dès la déclaration de l'incident (§11.6, étape 1) et les pools Karpenter couvrent au moins six familles Graviton.
 
 ### 11.4 Disponibilité des images et artefacts
 
@@ -773,14 +835,14 @@ Ce paragraphe formalise DEC-02 : région primaire `eu-west-3` (Paris), région d
 - KMS : clés multirégionales partageant le même matériel, ce qui rend déchiffrables à Francfort les données chiffrées à Paris.
 - SPIRE : domaine de confiance propre à Francfort, fédéré avec celui de Paris par échange des bundles, ce qui authentifie les flux de réplication F-19 et F-20.
 - Certificats publics émis à l'avance dans chaque région par cert-manager (validation DNS-01) : aucun renouvellement n'est nécessaire au moment de la bascule.
-- Keycloak : royaumes décrits par le code, base répliquée avec `pg-core`, clés de signature des jetons dans des clés KMS multirégionales, de sorte que les jetons en cours restent valides.
+- Keycloak : royaumes décrits par le code, base répliquée avec `pg-core`, clés de signature des jetons conservées dans Secrets Manager et répliquées avec les autres secrets (DEC-27), de sorte que les jetons en cours restent valides.
 - Configuration de plateforme : dépôt Git unique avec superpositions par région ; aucune modification manuelle en reprise (NFR-MAINT-03).
 
 ### 11.6 Procédure de bascule du routage
 
-1. Déclaration de l'incident régional, ouverture de la cellule de crise, horodatage T0.
+1. Déclaration de l'incident régional, ouverture de la cellule de crise, horodatage T0 ; demande immédiate de réservations de capacité à la demande pour l'edge et Centrifugo (DEC-26).
 2. Isolement de Paris : répartition du trafic Global Accelerator à 0 % pour Paris ; arrêt de MirrorMaker 2 et des réplications entrantes à Francfort, afin qu'un retour partiel de Paris ne crée pas deux régions actives ; révocation des rôles d'écriture des services de Paris s'ils sont encore joignables.
-3. Kafka : les topics `msg` et `read_pointers` sont répliqués avec une politique de réplication à l'identique, qui conserve leurs noms. La borne d'horodatage (`message.timestamp.before.max.ms`), désactivée pendant la réplication puisque MirrorMaker 2 conserve les horodatages d'origine, est réactivée. Les positions des groupes de consommateurs sont traduites par les points de contrôle de MirrorMaker 2.
+3. Kafka : les topics `msg` et `read_pointers` sont répliqués avec une politique de réplication à l'identique, qui conserve leurs noms. La borne d'horodatage (`message.timestamp.before.max.ms`), désactivée pendant la réplication puisque MirrorMaker 2 conserve les horodatages d'origine, est réactivée. Les positions des groupes de consommateurs sont traduites par les points de contrôle de MirrorMaker 2. La rétention est rétablie à 7 jours et les volumes des brokers sont étendus à chaud (DEC-28).
 4. PostgreSQL : promotion du standby cluster, ajout d'un troisième membre, activation de la réplication synchrone stricte.
 5. `messaging-writer` reprend le topic `msg` depuis les positions traduites et comble l'écart avec la base promue ; l'écriture est idempotente. Le filigrane de stabilité est recalculé (DEC-16).
 6. Application de la superposition GitOps de bascule : démarrage et extension des flottes.

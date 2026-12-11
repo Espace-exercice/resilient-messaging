@@ -101,9 +101,10 @@ channels:
     title: Canal de conversation
     summary: Nouveaux messages et statuts d'une conversation.
     description: |
-      Souscription soumise à un jeton émis après contrôle d'appartenance.
-      Le retrait d'un membre entraîne son désabonnement immédiat par l'API
-      serveur de Centrifugo. L'historique du canal est conservé 120 s et
+      Souscription soumise à un jeton de 300 s émis après contrôle
+      d'appartenance, renouvelé sur la connexion établie. Le retrait d'un
+      membre entraîne son désabonnement par l'API serveur de Centrifugo,
+      sans attendre l'expiration du jeton. L'historique du canal est conservé 120 s et
       borné à 100 publications, pour la reprise après une coupure brève.
     servers:
       - $ref: '#/servers/centrifugo'
@@ -298,9 +299,27 @@ components:
         Jeton de connexion Centrifugo, transmis dans la commande `connect`
         du protocole client, et jetons de souscription aux canaux
         `conversation:{conversation_id}`, transmis dans la commande
-        `subscribe`. Durée de vie de 300 s, émis par
-        `POST /v1/realtime/tokens` après vérification du jeton d'accès lié
-        par DPoP.
+        `subscribe`. Émis par `POST /v1/realtime/tokens` après vérification
+        du jeton d'accès lié par DPoP ; signés en ECDSA P-256 par
+        `sync-api` ; non liés par DPoP.
+
+        Centrifugo ne vérifie ces jetons qu'à l'établissement de la
+        connexion ou de la souscription, alors qu'une connexion dure
+        souvent plusieurs heures :
+
+        - Durée de vie : 300 s, revendication `exp` obligatoire.
+        - Renouvellement : Centrifugo demande un nouveau jeton avant `exp`
+          (rafraîchissement de la connexion et de chaque souscription) et
+          ferme la connexion ou la souscription à défaut. Le terminal
+          renouvelle 60 s avant l'échéance, en un seul appel à
+          `POST /v1/realtime/tokens`.
+        - Révocation : désabonnement par l'API serveur lors du retrait d'un
+          membre ; déconnexion sans reconnexion automatique lors de la
+          révocation d'un terminal ou d'un compte. Ces appels sont
+          réessayés depuis une file persistante ; à défaut, le refus du
+          renouvellement borne la révocation à 300 s.
+
+        Référence : DEC-23, `docs/02-architectures-couplees.md`, §6.2.
     spiffeMtls:
       type: X509
       description: |
@@ -395,7 +414,9 @@ components:
         Clé de partition Kafka : `conversation_id`. Produit à partir de
         `PUT /v1/conversations/{conversation_id}/read-pointer` ; republié
         sur `personal:#{user_id}` pour aligner les autres terminaux de
-        l'utilisateur. `device_id` désigne le terminal d'origine.
+        l'utilisateur. `device_id` désigne le terminal d'origine ; il est
+        présent dans ces deux contextes, et n'est omis que dans les
+        pointeurs des autres membres renvoyés par `GET /v1/sync`.
       contentType: application/json
       traits:
         - $ref: '#/components/messageTraits/TracedEvent'
@@ -564,10 +585,18 @@ components:
     DeliveryAck:
       title: DeliveryAck
       description: >-
-        Pointeur de remise High-Water Mark, monotone. Tenu par terminal :
-        device_id est présent dans les événements du topic read_pointers ;
-        il est omis dans les pointeurs agrégés par utilisateur que renvoie
-        GET /v1/sync pour les autres membres.
+        Pointeur de remise High-Water Mark, monotone, tenu par terminal.
+        device_id est facultatif. Présent : dans le topic read_pointers et,
+        dans GET /v1/sync, pour les pointeurs des terminaux de l'utilisateur
+        du jeton. Absent : dans GET /v1/sync, pour les autres membres, dont
+        le pointeur est agrégé par utilisateur (maximum de ses terminaux).
+        Règle commune à DeliveryAck et ReadPointer : l'absence de device_id
+        signifie que l'information n'est pas divulguée dans ce contexte ;
+        elle ne signifie jamais un terminal inconnu, supprimé ou révoqué, et
+        un consommateur ne doit pas l'interpréter ainsi. La valeur null
+        n'est jamais utilisée et n'est pas valide. Le champ est omis par le
+        serveur lorsqu'il construit la réponse ; il n'appartient pas au
+        client de le masquer.
       type: object
       additionalProperties: false
       required:
@@ -587,9 +616,13 @@ components:
       title: ReadPointer
       description: >-
         Pointeur de lecture High-Water Mark, monotone, tenu par utilisateur.
-        device_id désigne le terminal d'origine ; il est présent dans le
-        topic read_pointers et sur le canal personal:#{user_id}, omis dans
-        les pointeurs des autres membres renvoyés par GET /v1/sync.
+        device_id, facultatif, désigne le terminal d'origine. Présent : dans
+        le topic read_pointers, sur le canal personal:#{user_id} et, dans
+        GET /v1/sync, pour le pointeur de l'utilisateur du jeton. Absent :
+        dans GET /v1/sync, pour les autres membres. Même règle que
+        DeliveryAck : absence signifie non-divulgation, jamais un terminal
+        inconnu, supprimé ou révoqué ; null n'est jamais utilisé ; l'omission
+        est faite par le serveur.
       type: object
       additionalProperties: false
       required:

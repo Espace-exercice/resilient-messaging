@@ -38,10 +38,10 @@ info:
     | --- | --- |
     | API1 Broken Object Level Authorization | Contrôle d'appartenance décrit pour chaque opération (`x-object-level-authorization`) ; un non-membre reçoit `404`, indiscernable d'un objet inexistant |
     | API2 Broken Authentication | OAuth 2.1 + PKCE, jetons courts liés par DPoP, nonce serveur, preuve vérifiée par OPA à l'edge |
-    | API3 Broken Object Property Level Authorization | `additionalProperties: false` sur tous les schémas ; identités dérivées du jeton ; pointeurs d'autres utilisateurs sans identifiant de terminal |
-    | API4 Unrestricted Resource Consumption | Plafonds de pagination (`limit` ≤ 100), d'attente (`wait_seconds` ≤ 30), de tailles, de tableaux ; limitation de débit par terminal (`x-rate-limit`) |
+    | API3 Broken Object Property Level Authorization | `additionalProperties: false` sur tous les schémas ; identités dérivées du jeton ; pointeurs d'autres utilisateurs construits par le serveur sans identifiant de terminal (règle de présence de `device_id`) |
+    | API4 Unrestricted Resource Consumption | Plafonds de pagination (`limit` ≤ 100), d'attente (`wait_seconds` ≤ 30), de tailles, de tableaux ; limitation de débit par terminal et par utilisateur (`x-rate-limit`) |
     | API5 Broken Function Level Authorization | Portées OAuth par opération ; aucune fonction d'administration exposée sur ce plan |
-    | API6 Unrestricted Access to Sensitive Business Flows | Limitation de débit par terminal sur l'envoi et les pièces jointes ; délestage N2 et N3 (`429`) |
+    | API6 Unrestricted Access to Sensitive Business Flows | Limitation de débit par terminal, doublée d'un plafond par utilisateur qui interdit le contournement par multiplication des terminaux ; délestage N2 et N3 (`429`) |
     | API7 Server Side Request Forgery | Aucun paramètre ne porte d'URL fournie par le client ; les URL de pièces jointes sont générées par le serveur |
     | API8 Security Misconfiguration | TLS 1.3 seul, erreurs RFC 9457 sans détail interne, validation du schéma à l'edge |
     | API9 Improper Inventory Management | Version majeure dans le chemin (`/v1`), contrat unique versionné, aucune route hors contrat routée par Envoy |
@@ -49,13 +49,33 @@ info:
 
     ## Limitation de débit
 
+    Chaque opération est limitée à deux niveaux, cumulativement : un quota
+    par terminal (`x-rate-limit.per_device`) et un plafond par utilisateur,
+    tous terminaux confondus (`x-rate-limit.per_user`), sur une fenêtre de
+    `window_seconds`. Une requête est refusée dès que l'un des deux est
+    atteint. Les clés de compteur sont le `device_id` et le `user_id` du
+    jeton d'accès vérifié, jamais une valeur fournie par le client.
+
+    Les valeurs de `x-rate-limit` sont des hypothèses de capacité (H-18 à
+    H-24 de `docs/01-cadrage-et-nfr.md`, §2.2), non des engagements
+    contractuels : elles sont validées puis ajustées par les tests de
+    charge, au regard des percentiles de latence, du taux de refus sur des
+    profils légitimes et de la consommation de ressources. Un client ne
+    doit pas les coder en dur ; il se règle sur les en-têtes reçus.
+
+    Les compteurs sont partagés par toutes les instances de l'edge, dans
+    les trois zones de disponibilité : ouvrir plusieurs terminaux ou
+    atteindre plusieurs instances ne permet pas de dépasser les plafonds.
+
     Chaque réponse porte `RateLimit-Limit`, `RateLimit-Remaining` et
-    `RateLimit-Reset` ; chaque refus `429` ou `503` porte `Retry-After`. Les
-    quotas par terminal (`x-rate-limit`) sont des paramètres de
-    dimensionnement : le débit nominal de 5 000 msg/s réparti sur 150 000
-    terminaux connectés représente 0,033 msg/s par terminal, et les quotas
-    laissent une marge d'au moins deux ordres de grandeur pour le rejeu
-    d'une file d'émission après reconnexion.
+    `RateLimit-Reset`, calculés sur le niveau le plus proche de
+    l'épuisement. Un dépassement reçoit `429`, de type `rate-limited`, avec
+    `Retry-After`. Politique de reprise attendue du client : attendre
+    `Retry-After` augmenté d'une gigue aléatoire de 0 à 20 % ; en cas de
+    refus répétés, attente exponentielle dont `Retry-After` est le
+    plancher ; conservation de la file d'émission, sans perte ; regroupement
+    des accusés de remise et des pointeurs de lecture en attente ;
+    ralentissement préventif lorsque `RateLimit-Remaining` approche de zéro.
 
     ## Erreurs
 
@@ -117,9 +137,9 @@ paths:
         `sender_user_id`. Chaque `attachment_ids` doit appartenir à la même
         conversation et avoir été téléversé par ce terminal, sinon `409`.
       x-rate-limit:
-        key: device_id
-        limit: 300
         window_seconds: 60
+        per_device: 300
+        per_user: 600
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - $ref: '#/components/parameters/DPoPProof'
@@ -196,8 +216,15 @@ paths:
           sans faire avancer le curseur.
         - `delivery_pointers` et `read_pointers` : pointeurs modifiés depuis
           la synchronisation précédente ; pour les autres utilisateurs, le
-          pointeur de remise est agrégé par utilisateur et ne porte pas
-          d'identifiant de terminal.
+          pointeur de remise est agrégé par utilisateur et aucun pointeur ne
+          porte de `device_id` (voir les schémas `DeliveryAck` et
+          `ReadPointer`).
+
+        Autorisation par objet : chaque message, stable ou provisoire, et
+        chaque pointeur est contrôlé individuellement avant d'entrer dans la
+        réponse. Si le périmètre d'appartenance de l'utilisateur ne peut pas
+        être établi, la réponse est `503` ; une page n'est jamais servie sans
+        ce filtrage.
 
         Long-polling : avec `wait_seconds` > 0 et sans nouveauté, la requête
         est tenue jusqu'à l'arrivée d'un message ou jusqu'à l'échéance, puis
@@ -210,14 +237,18 @@ paths:
       security:
         - dpopOAuth: [messages:read]
       x-object-level-authorization: >-
-        Aucun identifiant d'objet n'est fourni : les résultats sont filtrés
-        sur les conversations dont l'utilisateur du jeton est membre, et sur
-        les messages postérieurs à l'ajout du terminal du jeton au groupe
-        MLS.
+        Aucun identifiant d'objet n'est fourni, mais l'autorisation est
+        vérifiée sur chaque objet renvoyé, et non sur le seul accès à la
+        route. Un message n'est renvoyé que si l'utilisateur du jeton est
+        membre de sa conversation, si son msg_id est postérieur à l'ajout du
+        terminal du jeton au groupe MLS et antérieur à la sortie éventuelle
+        de l'utilisateur ; un pointeur, que si l'utilisateur est membre de
+        sa conversation. Le filtrage en base est doublé d'un contrôle de
+        chaque objet avant sérialisation.
       x-rate-limit:
-        key: device_id
-        limit: 120
         window_seconds: 60
+        per_device: 120
+        per_user: 240
       parameters:
         - $ref: '#/components/parameters/SinceMsgId'
         - $ref: '#/components/parameters/Limit'
@@ -272,9 +303,9 @@ paths:
         `404`. Le pointeur est enregistré pour l'utilisateur du jeton ;
         aucun champ ne permet de désigner un autre utilisateur.
       x-rate-limit:
-        key: device_id
-        limit: 120
         window_seconds: 60
+        per_device: 120
+        per_user: 240
       parameters:
         - $ref: '#/components/parameters/ConversationIdPath'
         - $ref: '#/components/parameters/DPoPProof'
@@ -337,9 +368,9 @@ paths:
         du lot, sinon `404` pour la requête entière. Les pointeurs sont
         enregistrés pour le terminal du jeton.
       x-rate-limit:
-        key: device_id
-        limit: 60
         window_seconds: 60
+        per_device: 60
+        per_user: 120
       parameters:
         - $ref: '#/components/parameters/DPoPProof'
         - $ref: '#/components/parameters/Traceparent'
@@ -399,9 +430,9 @@ paths:
         `404`. La pièce jointe est rattachée au terminal du jeton, seul
         autorisé à la référencer dans un message.
       x-rate-limit:
-        key: device_id
-        limit: 30
         window_seconds: 60
+        per_device: 30
+        per_user: 60
       parameters:
         - $ref: '#/components/parameters/DPoPProof'
         - $ref: '#/components/parameters/Traceparent'
@@ -464,9 +495,9 @@ paths:
         autres cas (pièce jointe inconnue, purgée, non référencée, ou
         utilisateur non membre), la réponse est `404`.
       x-rate-limit:
-        key: device_id
-        limit: 120
         window_seconds: 60
+        per_device: 120
+        per_user: 240
       parameters:
         - $ref: '#/components/parameters/AttachmentIdPath'
         - $ref: '#/components/parameters/DPoPProof'
@@ -514,24 +545,38 @@ paths:
         d'accès. Le canal `personal:#{user_id}` ne demande pas de jeton de
         souscription : le séparateur `#` le restreint à son utilisateur.
 
-        Le terminal renouvelle ses jetons avant échéance en rappelant cette
-        opération. Le retrait d'un membre entraîne son désabonnement
-        immédiat par l'API serveur de Centrifugo, indépendamment de la durée
-        de vie des jetons.
+        Centrifugo ne vérifie un jeton qu'à l'établissement de la connexion
+        ou de la souscription. Sur une connexion établie :
 
-        Cette route complète le référentiel du §3.4 de CLAUDE.md, qui ne
-        nomme pas l'émission des jetons Centrifugo prévue par
-        `docs/02-architectures-couplees.md` (§6.2).
+        - Renouvellement : Centrifugo exige un nouveau jeton avant
+          l'échéance (`expires_at`), faute de quoi il ferme la connexion ou
+          la souscription. Le terminal rappelle cette opération 60 s avant
+          l'échéance, en un seul appel couvrant le jeton de connexion et
+          toutes ses souscriptions, et transmet les jetons obtenus à
+          Centrifugo sans rompre la connexion.
+        - Révocation : le retrait d'un membre entraîne son désabonnement par
+          l'API serveur de Centrifugo ; la révocation d'un terminal ou d'un
+          compte entraîne la déconnexion de ses connexions, sans
+          reconnexion automatique. La révocation ne dépend pas de
+          l'expiration des jetons, qui la borne à 300 s si l'appel à l'API
+          serveur échoue, puisque le renouvellement est alors refusé.
+        - Liaison : les jetons portent l'utilisateur et le terminal du jeton
+          d'accès ; ils ne sont pas liés par DPoP.
+
+        Référence : DEC-23, `docs/02-architectures-couplees.md`, §6.2.
       security:
         - dpopOAuth: [messages:read]
       x-object-level-authorization: >-
-        L'utilisateur du jeton doit être membre de chaque `conversation_id`
-        demandé, sinon `404` pour la requête entière. Les jetons émis sont
-        liés à l'utilisateur et au terminal du jeton d'accès.
+        Un jeton de souscription n'est émis que pour les conversation_id dont
+        l'utilisateur du jeton est membre ; les autres sont absents de
+        subscriptions, sans distinction entre une conversation inexistante et
+        une conversation non autorisée. Un renouvellement n'échoue donc pas
+        en bloc après le retrait d'un membre. Aucun jeton n'est émis pour un
+        terminal révoqué (401).
       x-rate-limit:
-        key: device_id
-        limit: 30
         window_seconds: 60
+        per_device: 30
+        per_user: 60
       parameters:
         - $ref: '#/components/parameters/DPoPProof'
         - $ref: '#/components/parameters/Traceparent'
@@ -561,8 +606,6 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
         '413':
           $ref: '#/components/responses/ContentTooLarge'
         '415':
@@ -677,19 +720,22 @@ components:
 
   headers:
     RateLimit-Limit:
-      description: Quota de requêtes de la fenêtre courante pour ce terminal et cette opération.
+      description: >-
+        Limite de la fenêtre courante pour cette opération, au niveau (terminal
+        ou utilisateur) dont le rapport entre requêtes restantes et limite
+        est le plus faible.
       schema:
         type: integer
         minimum: 0
         maximum: 100000
     RateLimit-Remaining:
-      description: Requêtes restantes dans la fenêtre courante.
+      description: Requêtes restantes dans la fenêtre courante, au même niveau que RateLimit-Limit.
       schema:
         type: integer
         minimum: 0
         maximum: 100000
     RateLimit-Reset:
-      description: Nombre de secondes avant la réinitialisation du quota.
+      description: Nombre de secondes avant la réinitialisation du compteur décrit par RateLimit-Limit.
       schema:
         type: integer
         minimum: 0
@@ -804,7 +850,12 @@ components:
           schema:
             $ref: '#/components/schemas/ProblemDetails'
     TooManyRequests:
-      description: Quota du terminal dépassé, ou délestage N2 ou N3 en cours.
+      description: >-
+        Quota du terminal ou plafond de l'utilisateur atteint (type
+        `rate-limited`), ou délestage N2 ou N3 en cours (type
+        `load-shedding`). Le client attend `Retry-After` augmenté d'une gigue
+        de 0 à 20 %, puis applique une attente exponentielle dont
+        `Retry-After` est le plancher.
       headers:
         Retry-After:
           $ref: '#/components/headers/Retry-After'
@@ -951,10 +1002,18 @@ components:
     DeliveryAck:
       title: DeliveryAck
       description: >-
-        Pointeur de remise High-Water Mark, monotone. Tenu par terminal :
-        device_id est présent dans les événements du topic read_pointers ;
-        il est omis dans les pointeurs agrégés par utilisateur que renvoie
-        GET /v1/sync pour les autres membres.
+        Pointeur de remise High-Water Mark, monotone, tenu par terminal.
+        device_id est facultatif. Présent : dans le topic read_pointers et,
+        dans GET /v1/sync, pour les pointeurs des terminaux de l'utilisateur
+        du jeton. Absent : dans GET /v1/sync, pour les autres membres, dont
+        le pointeur est agrégé par utilisateur (maximum de ses terminaux).
+        Règle commune à DeliveryAck et ReadPointer : l'absence de device_id
+        signifie que l'information n'est pas divulguée dans ce contexte ;
+        elle ne signifie jamais un terminal inconnu, supprimé ou révoqué, et
+        un consommateur ne doit pas l'interpréter ainsi. La valeur null
+        n'est jamais utilisée et n'est pas valide. Le champ est omis par le
+        serveur lorsqu'il construit la réponse ; il n'appartient pas au
+        client de le masquer.
       type: object
       additionalProperties: false
       required:
@@ -974,9 +1033,13 @@ components:
       title: ReadPointer
       description: >-
         Pointeur de lecture High-Water Mark, monotone, tenu par utilisateur.
-        device_id désigne le terminal d'origine ; il est présent dans le
-        topic read_pointers et sur le canal personal:#{user_id}, omis dans
-        les pointeurs des autres membres renvoyés par GET /v1/sync.
+        device_id, facultatif, désigne le terminal d'origine. Présent : dans
+        le topic read_pointers, sur le canal personal:#{user_id} et, dans
+        GET /v1/sync, pour le pointeur de l'utilisateur du jeton. Absent :
+        dans GET /v1/sync, pour les autres membres. Même règle que
+        DeliveryAck : absence signifie non-divulgation, jamais un terminal
+        inconnu, supprimé ou révoqué ; null n'est jamais utilisé ; l'omission
+        est faite par le serveur.
       type: object
       additionalProperties: false
       required:

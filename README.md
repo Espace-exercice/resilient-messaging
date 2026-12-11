@@ -4,7 +4,7 @@ Ce dépôt contient la spécification d'architecture d'une plateforme de message
 
 | Attribut | Valeur |
 | --- | --- |
-| Avancement | Prompts 1 à 3 livrés : cadrage, exigences non fonctionnelles, architectures couplées, arbitrages de résilience, modèle de données, cinématiques critiques et contrats d'interface |
+| Avancement | Prompts 1 à 4 livrés : cadrage, exigences non fonctionnelles, architectures couplées, arbitrages de résilience, modèle de données, cinématiques critiques, contrats d'interface, sécurité défensive, modèle FinOps et ADR. Le budget d'infrastructure est tenu sous condition de l'arbitrage PO-08 (§4) |
 | Référentiel | [CLAUDE.md](CLAUDE.md), qui prévaut sur tout autre document en cas de divergence |
 | Langue | Français ; termes techniques consacrés en anglais |
 
@@ -34,7 +34,7 @@ Trois partis pris structurent la réponse :
 | 1 | `README.md`, `docs/01-cadrage-et-nfr.md`, `docs/02-architectures-couplees.md` | Vision, cadrage, exigences, architecture d'ensemble |
 | 2 | `docs/03-donnees-et-flux.md` ; révision de `CLAUDE.md`, `docs/01` et `docs/02` | Arbitrages de résilience, modèle de données, partitionnement, Sync Engine, séquences critiques, FMEA |
 | 3 | `api/openapi.yaml`, `api/asyncapi.yaml` | Contrats REST et événementiels |
-| 4 | `docs/04-securite-mitre-finops.md`, `adr/001` à `adr/003` | Défense en profondeur, couverture MITRE ATT&CK, modèle FinOps, décisions formalisées |
+| 4 | `docs/04-securite-mitre-finops.md`, `adr/001` à `adr/003` ; révision de `CLAUDE.md`, `docs/01` à `docs/03` et des contrats | Jetons temps réel, limitation de débit, confidentialité des pointeurs, défense en profondeur, couverture MITRE ATT&CK, modèle FinOps, décisions formalisées |
 | 5 | `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases |
 | 6 | `README.md` | Mise à jour finale du point d'entrée |
 
@@ -93,7 +93,7 @@ flowchart LR
 4. `fanout-worker` publie `NewMessage` sur `conversation:{conversation_id}` ; `messaging-writer` persiste par lots dans PostgreSQL.
 5. Les terminaux destinataires accusent la remise par `POST /v1/delivery-acks` et la lecture par `PUT /v1/conversations/{conversation_id}/read-pointer` ; seuls des pointeurs High-Water Mark monotones sont stockés.
 
-Les décisions structurantes sont indexées au §10 de [02 — Architectures couplées](docs/02-architectures-couplees.md).
+Les décisions structurantes sont indexées au §10 de [02 — Architectures couplées](docs/02-architectures-couplees.md). Trois d'entre elles sont formalisées par des ADR : identifiants et idempotence ([ADR-001](adr/001-uuidv7-et-idempotence.md)), passerelle WebSocket ([ADR-002](adr/002-centrifugo-vs-custom-ws.md)), accès d'exploitation ([ADR-003](adr/003-segregation-vpn-wireguard-bastion-suricata.md)).
 
 ## 4. Objectifs chiffrés
 
@@ -115,6 +115,8 @@ Les décisions structurantes sont indexées au §10 de [02 — Architectures cou
 
 Les exigences sont définies dans [01 — Cadrage et NFR](docs/01-cadrage-et-nfr.md).
 
+Tenue du budget : le modèle FinOps de [04 — Sécurité, MITRE ATT&CK et FinOps](docs/04-securite-mitre-finops.md) (§5) chiffre le socle S0, qui applique les décisions actées et les leviers d'optimisation (Graviton, KEDA, engagements, persistance par lots, URL pré-signées), à 15 739 € par mois, soit 4,9 % au-dessus du budget. Le scénario S1 le ramène à 14 332 € (0,0143 € / MAU / mois) au prix de trois arbitrages, dont la réduction de la rétention serveur de 30 à 21 jours ; sa marge de 4,5 % reste sensible au taux de change et au trafic. La décision est ouverte (PO-08).
+
 ## 5. Socle normatif
 
 | Référence | Objet | Application dans le projet |
@@ -126,6 +128,7 @@ Les exigences sont définies dans [01 — Cadrage et NFR](docs/01-cadrage-et-nfr
 | OWASP ASVS 5.0 | Exigences de vérification de la sécurité applicative | Niveau 2, niveau 3 pour l'authentification, les sessions et la cryptographie |
 | OWASP API Security Top 10 (2023) | Risques propres aux API | Conformité des contrats OpenAPI et AsyncAPI |
 | NIST SP 800-207 | Architecture Zero Trust | Plan d'accès Public BYOD |
+| MITRE ATT&CK Enterprise | Référentiel de techniques d'attaque | Couverture de T1190, T1528, T1021, T1059, T1567 et T1485 |
 | Guides de l'ANSSI | Administration sécurisée des systèmes d'information ; configuration d'un système GNU/Linux ; recommandations de sécurité relatives à TLS ; journalisation | Plan Privé / Exploitation, durcissement du Bastion, configuration TLS, chaîne d'audit |
 | ISO/IEC 27001:2022 | Système de management de la sécurité de l'information, annexe A | Matrice de conformité des mesures |
 | ISO/IEC 25010:2023 | Modèle de qualité des produits logiciels | Matrice de conformité des caractéristiques de qualité |
@@ -137,17 +140,17 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 
 | Chemin | Contenu | Prompt | Statut |
 | --- | --- | --- | --- |
-| [CLAUDE.md](CLAUDE.md) | Référentiel de gouvernance de la spécification | — | Livré, révisé au prompt 2 (RPO par nature de donnée, principe d'arbitrage) |
+| [CLAUDE.md](CLAUDE.md) | Référentiel de gouvernance de la spécification | — | Livré, révisé aux prompts 2 (RPO par nature de donnée, principe d'arbitrage) et 4 (route des jetons temps réel) |
 | [README.md](README.md) | Point d'entrée exécutif | 1, mis à jour en 6 | Livré (version du prompt 1) |
-| [docs/01-cadrage-et-nfr.md](docs/01-cadrage-et-nfr.md) | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 | Livré, révisé au prompt 2 |
-| [docs/02-architectures-couplees.md](docs/02-architectures-couplees.md) | Vue d'ensemble, 4 plans couplés, plans d'accès, flux réseau, haute disponibilité des données, reprise régionale | 1 | Livré, révisé au prompt 2 |
-| [docs/03-donnees-et-flux.md](docs/03-donnees-et-flux.md) | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 | Livré |
-| [api/openapi.yaml](api/openapi.yaml) | Contrat REST public, OpenAPI 3.1.0 | 3 | Livré |
-| [api/asyncapi.yaml](api/asyncapi.yaml) | Contrat événementiel WebSocket et Kafka, AsyncAPI 3.0.0 | 3 | Livré |
-| `docs/04-securite-mitre-finops.md` | Défense en profondeur, couverture MITRE ATT&CK, modèle FinOps | 4 | À venir |
-| `adr/001-uuidv7-et-idempotence.md` | ADR identifiants et idempotence | 4 | À venir |
-| `adr/002-centrifugo-vs-custom-ws.md` | ADR passerelle WebSocket | 4 | À venir |
-| `adr/003-segregation-vpn-wireguard-bastion-suricata.md` | ADR accès d'exploitation | 4 | À venir |
+| [docs/01-cadrage-et-nfr.md](docs/01-cadrage-et-nfr.md) | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 | Livré, révisé aux prompts 2 et 4 |
+| [docs/02-architectures-couplees.md](docs/02-architectures-couplees.md) | Vue d'ensemble, 4 plans couplés, plans d'accès, flux réseau, haute disponibilité des données, reprise régionale | 1 | Livré, révisé aux prompts 2 et 4 |
+| [docs/03-donnees-et-flux.md](docs/03-donnees-et-flux.md) | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 | Livré, révisé au prompt 4 |
+| [api/openapi.yaml](api/openapi.yaml) | Contrat REST public, OpenAPI 3.1.0 | 3 | Livré, révisé au prompt 4 |
+| [api/asyncapi.yaml](api/asyncapi.yaml) | Contrat événementiel WebSocket et Kafka, AsyncAPI 3.0.0 | 3 | Livré, révisé au prompt 4 |
+| [docs/04-securite-mitre-finops.md](docs/04-securite-mitre-finops.md) | Défense en profondeur, couverture MITRE ATT&CK, arbitrages de sécurité, modèle FinOps | 4 | Livré |
+| [adr/001-uuidv7-et-idempotence.md](adr/001-uuidv7-et-idempotence.md) | ADR identifiants et idempotence | 4 | Livré |
+| [adr/002-centrifugo-vs-custom-ws.md](adr/002-centrifugo-vs-custom-ws.md) | ADR passerelle WebSocket | 4 | Livré |
+| [adr/003-segregation-vpn-wireguard-bastion-suricata.md](adr/003-segregation-vpn-wireguard-bastion-suricata.md) | ADR accès d'exploitation | 4 | Livré |
 | `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases | 5 | À venir |
 | [PROMPT.md](PROMPT.md) | Journal des prompts, tenu manuellement par l'auteur | — | Tenu par l'auteur |
 
@@ -155,8 +158,8 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 
 | Préfixe | Objet | Défini dans |
 | --- | --- | --- |
-| `DEC-xx` | Décision structurante justifiée selon 4 axes | [01](docs/01-cadrage-et-nfr.md), [02](docs/02-architectures-couplees.md), [03](docs/03-donnees-et-flux.md) |
-| `ADR-001` à `ADR-003` | Décision formalisée dans un fichier dédié de `adr/` | Prompt 4 |
+| `DEC-xx` | Décision structurante justifiée selon 4 axes | [01](docs/01-cadrage-et-nfr.md), [02](docs/02-architectures-couplees.md), [03](docs/03-donnees-et-flux.md), [04](docs/04-securite-mitre-finops.md) |
+| `ADR-001` à `ADR-003` | Décision formalisée dans un fichier dédié de `adr/` | [adr/](adr/) |
 | `NFR-xxx-xx` | Exigence non fonctionnelle avec seuil et méthode de vérification | [01](docs/01-cadrage-et-nfr.md) |
 | `H-xx` | Hypothèse de dimensionnement | [01](docs/01-cadrage-et-nfr.md) |
 | `BC-xx` | Bounded context | [01](docs/01-cadrage-et-nfr.md) |
@@ -165,3 +168,4 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 | `F-xx`, `FX-xx` | Flux réseau autorisé, flux explicitement interdit | [02](docs/02-architectures-couplees.md) |
 | `PO-xx` | Point ouvert soumis à arbitrage | [01](docs/01-cadrage-et-nfr.md) |
 | `FM-xx` | Mode de défaillance de la matrice FMEA | [03](docs/03-donnees-et-flux.md) |
+| `S0`, `S1` ; `A1`, `A2`, `P1`, `P2` | Scénarios de coût ; leviers d'arbitrage budgétaire | [04](docs/04-securite-mitre-finops.md) |

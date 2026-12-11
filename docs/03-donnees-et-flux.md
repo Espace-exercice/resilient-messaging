@@ -2,9 +2,9 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Livré (prompt 2) |
+| Statut | Livré (prompt 2), révisé (prompt 4 : autorisation par objet de la synchronisation, présence de `device_id`) |
 | Référentiel | [CLAUDE.md](../CLAUDE.md) |
-| Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [02 — Architectures couplées](02-architectures-couplees.md) |
+| Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [02 — Architectures couplées](02-architectures-couplees.md), [ADR-001](../adr/001-uuidv7-et-idempotence.md) |
 | Identifiants introduits | `DEC-16` à `DEC-22`, `FM-xx` (modes de défaillance) |
 
 Ce document spécifie le modèle de données, les identifiants et leur ordre, le stockage serveur et local, les cinématiques critiques et la matrice FMEA. Il s'appuie sur les composants des plans P1 à P4 décrits dans [02 — Architectures couplées](02-architectures-couplees.md). Les champs cités ici sont des champs logiques : leur forme exacte (types, formats, codes d'erreur) est fixée par les contrats [api/openapi.yaml](../api/openapi.yaml) et [api/asyncapi.yaml](../api/asyncapi.yaml), qui reprennent à l'identique les noms du §3.4 de [CLAUDE.md](../CLAUDE.md).
@@ -164,7 +164,7 @@ Décision : la stabilité est déduite de deux bornes imposées par la configura
 | FinOps | Aucun composant supplémentaire ; le chevauchement des synchronisations, limité à 15 s de messages, reste négligeable. |
 | Complexité d'implémentation | Calcul local à `messaging-writer` et deux paramètres de configuration ; l'abaissement de `replica.lag.time.max.ms` à 10 s doit être validé contre les pauses de ramasse-miettes des brokers lors des tests de charge. |
 
-Alternative écartée : registre des `msg_id` en cours d'écriture par processus producteur (invariant rompu par l'arrêt brutal d'un processus, coordination supplémentaire sur le chemin critique).
+Alternative écartée : registre des `msg_id` en cours d'écriture par processus producteur (invariant rompu par l'arrêt brutal d'un processus, coordination supplémentaire sur le chemin critique). Les identifiants sur lesquels repose ce filigrane sont formalisés par [ADR-001](../adr/001-uuidv7-et-idempotence.md).
 
 ### 2.3 Déduplication
 
@@ -188,6 +188,8 @@ Décision : l'idempotence ne repose sur aucun composant unique. Redis rend le re
 | Sécurité | La perte de Redis ne crée ni doublon visible ni perte (NFR-RES-02) ; l'unicité est vérifiée par le contexte propriétaire des données. |
 | FinOps | Pas de table d'idempotence dédiée à 72 000 000 lignes par jour : la vérification s'appuie sur un index des partitions de messages existantes. |
 | Complexité d'implémentation | La règle de convergence est une fonction pure, testable par propriétés ; elle doit être identique dans tous les clients. |
+
+Le choix des identifiants et de l'en-tête `Idempotency-Key` sur lequel repose cette déduplication est formalisé par [ADR-001](../adr/001-uuidv7-et-idempotence.md).
 
 ## 3. Stockage serveur
 
@@ -267,6 +269,35 @@ Décision : `msg` et `read_pointers` ont chacun 48 partitions, et ce nombre n'es
 | Sécurité | Sans objet. |
 | FinOps | 96 partitions, répliquées 3 fois, restent très en deçà des limites d'un cluster de 3 brokers. |
 | Complexité d'implémentation | Augmenter le nombre de partitions modifierait l'affectation des conversations aux partitions et romprait l'ordre par conversation : le nombre est donc dimensionné une fois pour toutes. Au-delà de la marge, un nouveau topic serait créé avec migration planifiée. |
+
+### 3.4 Autorisation par objet de la synchronisation et présence de `device_id`
+
+`GET /v1/sync` ne reçoit aucun identifiant d'objet, mais renvoie des objets de plusieurs conversations : messages stables, messages provisoires, pointeurs de remise et de lecture. Un contrôle d'accès global à la route ne suffit donc pas (OWASP API1). L'autorisation est vérifiée sur chaque objet renvoyé, par `sync-api`, au moment où la réponse est construite.
+
+| Étape | Règle |
+| --- | --- |
+| Périmètre d'appartenance | `sync-api` obtient l'ensemble des appartenances de l'utilisateur du jeton : pour chaque conversation, la date d'entrée et, le cas échéant, la date de sortie, ainsi que le point d'entrée du terminal du jeton dans le groupe MLS. Source : cache Redis alimenté par `conversation-api`, ou `conversation-api` directement si le cache est indisponible (FM-01). |
+| Filtrage en base | La requête sur `messaging.sync_feed` est restreinte aux conversations du périmètre et, pour chacune, aux `msg_id` compris entre le point d'entrée du terminal et la date de sortie éventuelle. Les pointeurs sont restreints aux mêmes conversations. |
+| Contrôle avant sérialisation | Chaque objet lu, message ou pointeur, est revérifié contre le périmètre avant d'entrer dans la réponse ; un objet hors périmètre est écarté et compté par une métrique d'alerte, car il révèle un défaut du filtrage. Les messages provisoires, issus de la consommation du topic `msg` et non de la base, passent par le même contrôle. |
+| Indisponibilité | Si le périmètre ne peut être établi, ni par le cache ni par `conversation-api`, `sync-api` répond `503` avec `Retry-After`. Une réponse n'est jamais servie sans filtrage, ni à partir d'un périmètre partiel. |
+| Membre retiré | Les messages postérieurs à la sortie ne sont plus renvoyés ; les pointeurs de la conversation non plus. Le terminal conserve ce qu'il a déjà reçu, chiffré dans son stockage local. |
+
+Le champ `device_id` des schémas communs `DeliveryAck` et `ReadPointer` est facultatif. Les deux schémas restent uniques et partagés par le contrat REST et le contrat événementiel ; c'est le contexte de diffusion qui détermine la présence du champ.
+
+| Contexte | `DeliveryAck.device_id` | `ReadPointer.device_id` |
+| --- | --- | --- |
+| Topic `read_pointers` (interne au cluster) | Présent : pointeur tenu par terminal | Présent : terminal d'origine |
+| Canal `personal:#{user_id}` | Sans objet : aucun `DeliveryAck` n'y est publié | Présent : le terminal d'origine reconnaît l'écho de sa propre mise à jour |
+| `GET /v1/sync`, pointeurs de l'utilisateur du jeton | Présent : un pointeur par terminal de l'utilisateur | Présent : terminal d'origine |
+| `GET /v1/sync`, pointeurs des autres membres | Absent : un seul pointeur par utilisateur, égal au maximum des pointeurs de ses terminaux | Absent |
+
+Règles de présence :
+
+- L'absence de `device_id` signifie uniquement que l'information n'est pas divulguée dans ce contexte. Elle ne signifie ni que le terminal est inconnu, ni qu'il a été supprimé ou révoqué, et aucun consommateur ne doit l'interpréter ainsi.
+- La valeur `null` n'est jamais utilisée pour représenter cette situation ; le schéma la refuse d'ailleurs, `device_id` étant de type chaîne. Le champ est soit présent avec un identifiant valide, soit absent.
+- La protection est appliquée par le serveur lors de la construction de la réponse : `sync-api` construit chaque pointeur à partir d'une liste explicite des champs autorisés pour le contexte, et non en retirant des champs d'un objet complet. Il n'appartient pas au client de masquer le champ, et un client modifié n'obtient pas davantage d'information.
+- Raison : l'identifiant de terminal d'un autre membre renseignerait sur le nombre et l'activité de ses terminaux, information sans utilité pour l'affichage des statuts (OWASP API3).
+- Vérification : tests de contrat sur les quatre contextes ci-dessus, qui échouent si un pointeur d'un autre membre porte `device_id` ou si un champ porte la valeur `null` ; test d'autorisation qui injecte en base un message et un pointeur d'une conversation hors périmètre et vérifie qu'ils n'apparaissent dans aucune page.
 
 ## 4. Stockage local chiffré
 
@@ -420,7 +451,7 @@ Règles associées :
 - Les accusés de remise sont regroupés par terminal sur une fenêtre de 2 s, à raison de 100 couples au plus par requête (§3.4 de [CLAUDE.md](../CLAUDE.md)). Le pointeur de lecture est envoyé à l'affichage effectif de la conversation, au plus une fois par seconde et par conversation.
 - `sync-api` refuse un pointeur dont l'horodatage est postérieur à l'horloge serveur de plus de 1 s, ainsi qu'un pointeur portant sur une conversation dont l'utilisateur n'est pas membre. Un pointeur inférieur à la valeur stockée est accepté mais sans effet, la mise à jour étant monotone.
 - `fanout-worker` met à jour le pointeur en base avant de publier le `StatusUpdate` correspondant : un terminal qui reçoit l'événement retrouve la même valeur par `GET /v1/sync`.
-- Agrégation : le statut « remis » d'un utilisateur vaut le maximum des pointeurs de remise de ses terminaux ; dans un groupe, « lu par tous » vaut le minimum des pointeurs de lecture des membres. Ces agrégats sont calculés par les terminaux à partir des pointeurs reçus (500 valeurs au plus), et non stockés par message (décision actée n° 8).
+- Agrégation : le statut « remis » d'un utilisateur vaut le maximum des pointeurs de remise de ses terminaux ; il est calculé par le serveur, qui ne diffuse aux autres membres qu'un pointeur par utilisateur, sans identifiant de terminal (§3.4). Dans un groupe, « lu par tous » vaut le minimum des pointeurs de lecture des membres, calculé par les terminaux à partir des pointeurs reçus (500 valeurs au plus). Aucun de ces agrégats n'est stocké par message (décision actée n° 8).
 
 ### 5.2 Reconnexion offline-first
 
@@ -583,8 +614,8 @@ Décision : un message qui référence une pièce jointe n'est accepté qu'une f
 
 | ID | Défaillance | Détection | Impact | Bascule automatique et retour nominal | G | O | D | Criticité |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| FM-01 | Bascule du primaire d'un shard Redis | Événement ElastiCache ; erreurs et délais clients au-delà de 20 ms | Clés des dernières secondes perdues ; diffusion Centrifugo interrompue quelques secondes | Modes dégradés par usage (§6.3.3 de [02](02-architectures-couplees.md)) : envoi sans voie rapide, appartenance lue auprès de `conversation-api`, limites locales d'Envoy ; retour automatique à la fin de la bascule | 4 | 4 | 2 | 32 |
-| FM-02 | Indisponibilité totale de Redis | Sondes de santé ; taux d'erreur Redis à 100 % | Centrifugo sans moteur ; plus de voie rapide d'idempotence ni de limitation globale | Mêmes modes dégradés ; terminaux en long-polling (FM-04) ; déduplication assurée par `messaging-writer` et par le client (DEC-18) | 6 | 2 | 2 | 24 |
+| FM-01 | Bascule du primaire d'un shard Redis | Événement ElastiCache ; erreurs et délais clients au-delà de 20 ms | Clés des dernières secondes perdues ; diffusion Centrifugo interrompue quelques secondes | Modes dégradés par usage (§6.3.3 de [02](02-architectures-couplees.md)) : envoi sans voie rapide, appartenance lue auprès de `conversation-api`, seaux locaux de limitation par pod Envoy (DEC-24) ; retour automatique à la fin de la bascule | 4 | 4 | 2 | 32 |
+| FM-02 | Indisponibilité totale de Redis | Sondes de santé ; taux d'erreur Redis à 100 % | Centrifugo sans moteur ; plus de voie rapide d'idempotence ni de limitation globale | Mêmes modes dégradés ; plafond par utilisateur approché au nombre de pods Envoy près, admission bornée par N3 ; terminaux en long-polling (FM-04) ; déduplication assurée par `messaging-writer` et par le client (DEC-18) | 6 | 2 | 2 | 24 |
 | FM-03 | Perte d'un nœud Centrifugo | Sondes Kubernetes ; chute du nombre de connexions | Reconnexion d'environ 25 000 terminaux | Reconnexion avec gigue sur les autres nœuds, au plus 5 000 connexions/s ; reprise par l'historique de 120 s, sinon `GET /v1/sync` | 3 | 4 | 2 | 24 |
 | FM-04 | Indisponibilité totale de Centrifugo | Échec de 2 tentatives WebSocket de 5 s côté terminal ; sondes synthétiques | Plus de temps réel par WebSocket | Long-polling `GET /v1/sync?wait_seconds=25`, soit 5 s de marge sous le maximum de 30 s ; `sync-api` répond dès qu'un message est consommé (DEC-22). Charge : 150 000 / 25 s = 6 000 requêtes/s au repos, jusqu'à 26 000 requêtes/s avec les 20 000 remises/s de H-14 ; retour au WebSocket par sonde périodique | 5 | 2 | 2 | 20 |
 | FM-05 | Lag Kafka supérieur à 10 000 messages | Lag par groupe de consommateurs, exporté vers KEDA et vers le contrôleur de délestage | Latence de bout en bout au-delà du budget ; filigrane retardé | KEDA dès 5 000 messages ; N1 à 10 000, N2 à 50 000, N3 à 200 000 (§4.4 de [02](02-architectures-couplees.md)) ; sortie avec hystérésis à 50 % de chaque seuil pendant 60 s | 5 | 4 | 2 | 40 |
