@@ -1,0 +1,397 @@
+# 01 — Cadrage, bounded contexts et exigences non fonctionnelles
+
+| Attribut | Valeur |
+| --- | --- |
+| Statut | Livré (prompt 1) |
+| Référentiel | [CLAUDE.md](../CLAUDE.md) |
+| Documents liés | [README.md](../README.md), [02 — Architectures couplées](02-architectures-couplees.md) |
+| Identifiants introduits | `H-xx`, `BC-xx`, `NFR-xxx-xx`, `SLI-xx`, `SLO-xx`, `S-xx`, `PO-xx`, `DEC-01` et `DEC-02` |
+
+Ce document fixe ce que la plateforme doit faire et avec quelles garanties. Il ne décrit pas comment les composants sont assemblés : ce point relève de [02 — Architectures couplées](02-architectures-couplees.md). Toute valeur chiffrée provient du §4 de [CLAUDE.md](../CLAUDE.md) ou en est dérivée ; dans ce second cas, le calcul figure à côté de la valeur.
+
+## 1. Périmètre
+
+### 1.1 Dans le périmètre
+
+| Domaine | Contenu |
+| --- | --- |
+| Conversations | Conversations à deux et groupes jusqu'à 500 membres ; gestion des membres et des rôles (propriétaire, administrateur, membre). |
+| Messages | Envoi par `POST /v1/messages`, réception temps réel par WebSocket Centrifugo, repli en long-polling par `GET /v1/sync`. Contenu chiffré de bout en bout par MLS (RFC 9420). |
+| Multi-terminal | Plusieurs terminaux par utilisateur (navigateur de bureau, mobile), chacun membre MLS à part entière et porteur de sa propre clé DPoP. |
+| Statuts | Accusés de remise par terminal et pointeur de lecture par utilisateur, selon le modèle High-Water Mark (décision actée n° 8). |
+| Pièces jointes | Fichiers jusqu'à 100 Mio, chiffrés sur le terminal, téléversés directement vers S3 (décision actée n° 9). |
+| Offline-first | Consultation et rédaction hors ligne, file d'émission locale rejouée de manière idempotente au retour du réseau. |
+| Notifications | Réveil des terminaux hors ligne par Web Push (RFC 8030), APNs ou FCM. La charge utile ne contient aucun contenu de message. |
+| Exploitation | Administration, supervision et réponse à incident, exclusivement par le plan Privé / Exploitation. |
+
+### 1.2 Hors périmètre de la première version
+
+| Sujet | Motif |
+| --- | --- |
+| Voix et vidéo | Pile média (SFU, TURN) distincte, sans incidence sur les choix de ce document. |
+| Recherche plein texte côté serveur | Incompatible avec le chiffrement de bout en bout ; la recherche est locale au terminal, sur l'IndexedDB déchiffré en mémoire. |
+| Restauration de l'historique sur un nouveau terminal | MLS ne donne pas accès aux messages antérieurs à l'ajout d'un terminal au groupe ; un mécanisme de partage d'historique fera l'objet d'une étude dédiée. |
+| Présence et indicateur de saisie | Fonctions à fort volume et faible valeur, premières candidates au délestage ; reportées après stabilisation du cœur. |
+| Fédération inter-organisations, bots et intégrations tierces | Hors de la cible de 12 semaines. |
+
+### 1.3 Canaux et terminaux
+
+- Client web : application monopage React/MobX pour les deux dernières versions majeures de Chrome, Edge, Firefox et Safari (bureau et iOS).
+- Mobile : même base de code en Progressive Web App ; une application empaquetée peut être ajoutée sans modifier les contrats, à condition de passer par les mêmes routes et les mêmes canaux.
+- Les terminaux sont réputés **non maîtrisés** (BYOD) : aucune hypothèse de MDM, de chiffrement du disque ou d'intégrité du système n'est retenue côté plan Public.
+
+## 2. Hypothèses de dimensionnement
+
+Les hypothèses `H-xx` sont des paramètres de conception. Elles sont soit reprises du §4 de [CLAUDE.md](../CLAUDE.md) (« Référence »), soit posées et justifiées ici (« Hypothèse »), soit calculées (« Dérivée »). Une hypothèse invalidée en phase de mesure entraîne la révision des valeurs qui en dépendent.
+
+| ID | Paramètre | Valeur | Nature | Calcul ou justification |
+| --- | --- | --- | --- | --- |
+| H-01 | Utilisateurs actifs mensuels | 1 000 000 MAU | Référence | §4 |
+| H-02 | Utilisateurs actifs quotidiens | 500 000 DAU | Hypothèse | Ratio DAU/MAU de 50 %, usage professionnel quotidien |
+| H-03 | Terminaux par utilisateur connecté | 1,5 | Hypothèse | Un poste de travail pour deux utilisateurs sur trois en plus du mobile |
+| H-04 | Connexions WebSocket simultanées au pic | 150 000 | Référence | §4, soit 15 % des MAU et 30 % des DAU |
+| H-05 | Débit nominal | 5 000 msg/s | Référence | §4, débit soutenu en heure de pointe |
+| H-06 | Capacité installée | 7 500 msg/s | Dérivée | Le débit nominal doit être tenu après perte d'une AZ : 5 000 / 2 AZ = 2 500 msg/s par AZ, × 3 AZ = 7 500 msg/s |
+| H-07 | Volume quotidien | 72 000 000 messages | Dérivée | Équivalent de 4 h au débit nominal : 5 000 × 14 400 s. Moyenne journalière 833 msg/s, rapport pic/moyenne de 6, soit 144 messages envoyés par DAU et par jour |
+| H-08 | Taille moyenne d'un message stocké | 1 Ko | Hypothèse | Contenu MLS chiffré, métadonnées et entrées d'index |
+| H-09 | Rétention serveur des messages | 30 jours | Hypothèse | Le serveur conserve le chiffré le temps d'atteindre les terminaux hors ligne ; l'historique de long terme réside sur les terminaux (voir PO-01) |
+| H-10 | Volume PostgreSQL utile | 3,24 To par nœud | Dérivée | 72 000 000 × 1 Ko = 72 Go/jour ; × 30 jours = 2,16 To ; × 1,5 pour les index = 3,24 To |
+| H-11 | Rétention Kafka | 7 jours | Hypothèse | Couvre le rejeu vers PostgreSQL et la reconstruction en région de reprise |
+| H-12 | Volume Kafka répliqué | 1,51 To | Dérivée | 72 Go/jour × 7 jours = 504 Go ; × facteur de réplication 3 |
+| H-13 | Terminaux destinataires en ligne par message | 4 en moyenne | Hypothèse | Majorité de conversations à deux (destinataire et autres terminaux de l'émetteur), minorité de groupes |
+| H-14 | Remises temps réel | 20 000 trames/s | Dérivée | 5 000 msg/s × 4 terminaux (H-13) |
+| H-15 | Diffusion maximale d'un message | 750 terminaux | Dérivée | Groupe de 500 membres × 1,5 terminal (H-03) |
+| H-16 | Requêtes HTTP au pic | 20 000 req/s | Dérivée | Voir le tableau 2.1 |
+| H-17 | Pièces jointes | 720 000 par jour, 360 Go/jour | Hypothèse | 1 % des messages (H-07), taille moyenne 500 Ko ; plafond de 100 Mio par fichier |
+
+### 2.1 Composition des requêtes HTTP au pic (H-16)
+
+| Route | Débit | Calcul |
+| --- | --- | --- |
+| `POST /v1/messages` | 5 000 req/s | H-05 |
+| `POST /v1/delivery-acks` | 10 000 req/s | 20 000 remises/s (H-14) regroupées par terminal sur une fenêtre de 2 s, à 2 remises par lot en moyenne |
+| `PUT /v1/conversations/{conversation_id}/read-pointer` | 2 500 req/s | Une avancée de pointeur pour 4 remises, la lecture étant regroupée par conversation affichée |
+| `GET /v1/sync` | 2 500 req/s | Resynchronisations après reconnexion et terminaux en long-polling (5 % des connexions, soit 7 500 terminaux) |
+| Total | 20 000 req/s | Hors pièces jointes, dont les octets ne transitent pas par l'edge |
+
+## 3. Découpage en bounded contexts
+
+### 3.1 Contextes
+
+| ID | Bounded context | Type de sous-domaine | Responsabilités | Unités déployables |
+| --- | --- | --- | --- | --- |
+| BC-01 | Identité et terminaux | Support | Enregistrement et révocation des terminaux, empreinte de la clé DPoP, couche anticorruption devant Keycloak | `device-registry` ; Keycloak |
+| BC-02 | Conversations | Cœur | Cycle de vie des conversations, appartenance (500 membres au plus), rôles, invariants d'autorisation objet | `conversation-api` |
+| BC-03 | Messagerie | Cœur | Acceptation des messages, idempotence, attribution du `msg_id`, écriture log-first dans Kafka, persistance par lots | `messaging-api`, `messaging-writer` |
+| BC-04 | Synchronisation et remise | Cœur | `GET /v1/sync`, filigrane de stabilité, pointeurs High-Water Mark, diffusion vers Centrifugo | `sync-api`, `fanout-worker` |
+| BC-05 | Groupes et clés MLS | Cœur | Annuaire de KeyPackages, validation des credentials, rôle de Delivery Service MLS (ordonnancement des Commits) | `mls-directory` |
+| BC-06 | Pièces jointes | Support | Émission des URL pré-signées, contrôle de taille, de type et d'appartenance, purge des objets orphelins | `attachments-api`, `attachments-janitor` |
+| BC-07 | Notifications | Support | Réveil des terminaux hors ligne, sans contenu | `push-worker` |
+| BC-08 | Audit et conformité | Générique | Collecte des événements de sécurité et d'administration, scellement WORM | Chaîne P4 (voir [02](02-architectures-couplees.md)) |
+| BC-09 | Administration | Support | Révocation de comptes et de terminaux, gestion des incidents, opérations de support ; exposé uniquement sur le plan Privé | `admin-api` |
+
+### 3.2 Carte des contextes
+
+Les flèches vont du contexte amont vers le contexte aval. Abréviations : OHS (Open Host Service), PL (Published Language), ACL (Anti-Corruption Layer), C/S (Customer/Supplier), CF (Conformist).
+
+```mermaid
+flowchart LR
+    subgraph CORE["Domaine cœur"]
+        BC02["BC-02 Conversations"]
+        BC03["BC-03 Messagerie"]
+        BC04["BC-04 Synchronisation et remise"]
+        BC05["BC-05 Groupes et clés MLS"]
+    end
+    subgraph SUP["Sous-domaines de support"]
+        BC01["BC-01 Identité et terminaux"]
+        BC06["BC-06 Pièces jointes"]
+        BC07["BC-07 Notifications"]
+        BC09["BC-09 Administration"]
+    end
+    subgraph GEN["Sous-domaines génériques et systèmes externes"]
+        KC["Keycloak"]
+        BC08["BC-08 Audit et conformité"]
+        S3EXT["Amazon S3"]
+        PUSH["Web Push, APNs, FCM"]
+    end
+
+    KC -->|"ACL"| BC01
+    BC01 -->|"OHS / PL : user_id, device_id"| BC02
+    BC01 -->|"OHS / PL : device_id"| BC04
+    BC02 -->|"C/S : appartenance"| BC03
+    BC02 -->|"C/S : appartenance"| BC04
+    BC02 -->|"C/S : appartenance"| BC06
+    BC02 <-->|"Partenariat : membres et état MLS"| BC05
+    BC03 -->|"PL : NewMessage, topic msg"| BC04
+    BC03 -->|"PL : NewMessage, topic msg"| BC07
+    S3EXT -->|"CF"| BC06
+    PUSH -->|"ACL"| BC07
+    BC01 -->|"OHS"| BC09
+    BC02 -->|"OHS"| BC09
+    BC01 -->|"CF : événements d'authentification"| BC08
+    BC09 -->|"CF : actions d'administration"| BC08
+```
+
+Points structurants de la carte :
+
+- BC-02 et BC-05 sont en partenariat : l'ajout d'un membre exige à la fois une décision d'appartenance (BC-02) et un Commit MLS consommant un KeyPackage (BC-05). L'ordre de ces deux opérations est fixé dans `docs/03-donnees-et-flux.md` (à venir).
+- Le seul langage publié entre contextes cœur est celui des événements `NewMessage`, `DeliveryAck`, `ReadPointer` et `StatusUpdate`, formalisé par le contrat AsyncAPI (prompt 3). Aucun contexte ne lit la base d'un autre.
+- BC-03 et BC-04 consultent l'appartenance via l'API interne de BC-02, avec un cache Redis invalidé explicitement par BC-02 à chaque changement de membres.
+
+### DEC-01 — Un service déployable par responsabilité, données privées par contexte
+
+Décision : chaque bounded context est implémenté par un ou deux microservices Node.js/TypeScript qui possèdent leur schéma de données de manière exclusive. Les échanges entre contextes passent par des API internes versionnées ou par les topics Kafka `msg` et `read_pointers`. Un contexte est scindé en deux unités lorsque ses chemins de lecture et d'écriture ont des profils de charge différents (`messaging-api` et `messaging-writer`, `sync-api` et `fanout-worker`).
+
+| Axe | Justification |
+| --- | --- |
+| Latence | Le chemin critique d'envoi ne traverse qu'un service (`messaging-api`) avant Kafka ; la persistance et la diffusion sont découplées et n'ajoutent pas de latence à l'acquittement. |
+| Sécurité | Le rayon d'impact d'une compromission est borné au schéma du contexte ; les politiques SPIFFE et Cilium s'expriment par service, ce qui rend la matrice des flux vérifiable. |
+| FinOps | Mise à l'échelle indépendante par KEDA : `fanout-worker` suit le lag Kafka, `sync-api` suit le nombre de requêtes, sans surdimensionner le reste. |
+| Complexité d'implémentation | Onze unités déployables restent à la portée d'une équipe hybride si les contrats précèdent le code ; le coût porte sur l'outillage commun (gabarit de service, bibliothèque OpenTelemetry, client Kafka) à livrer en phase 1. |
+
+Alternatives écartées : monolithe modulaire (déploiement couplé, mise à l'échelle uniforme du chemin d'écriture et des consommateurs) ; un service par agrégat (granularité excessive, transactions distribuées inutiles).
+
+## 4. Exigences non fonctionnelles
+
+Chaque exigence porte un identifiant stable, un seuil mesurable et une méthode de vérification. Les campagnes de test citées sont planifiées dans `PLAN.md` (à venir).
+
+### 4.1 Budget de latence de bout en bout
+
+La latence de bout en bout est mesurée entre l'émission de `POST /v1/messages` par le terminal émetteur et la réception de la trame `NewMessage` par le Sync Engine d'un terminal destinataire en ligne sur WebSocket. Le déchiffrement MLS et le rendu sont exclus et font l'objet de NFR-PERF-06.
+
+| Segment | Description | Budget p99 |
+| --- | --- | --- |
+| L1 | Réseau d'accès : terminal émetteur vers le point d'entrée | 35 ms |
+| L2 | Edge : Global Accelerator, NLB, Cilium, Envoy (TLS, WAF, routage) | 10 ms |
+| L3 | Autorisation : jeton, preuve DPoP et contexte évalués par OPA | 5 ms |
+| L4 | `messaging-api` : validation, appartenance (cache), idempotence, attribution du `msg_id` | 5 ms |
+| L5 | Écriture Kafka `acks=all`, réplication inter-AZ, `min.insync.replicas=2` | 25 ms |
+| L6 | Consommation par `fanout-worker` et publication vers Centrifugo | 20 ms |
+| L7 | Centrifugo vers la sortie edge | 15 ms |
+| L8 | Réseau d'accès : point d'entrée vers le terminal destinataire | 35 ms |
+| Total | | 150 ms |
+| Marge | Écart à l'objectif de 200 ms | 50 ms (25 %) |
+
+La somme des p99 par segment majore le p99 de la somme : le budget est donc conservateur. L'acquittement de l'émetteur intervient après L5 ; son budget est L1 + L2 + L3 + L4 + L5 + 35 ms de retour réseau = 115 ms.
+
+### 4.2 Performance
+
+| ID | Exigence | Seuil | Vérification |
+| --- | --- | --- | --- |
+| NFR-PERF-01 | Latence de bout en bout d'un message (définition du §4.1) | p99 < 200 ms sur 30 jours glissants | Sondes synthétiques par paires émetteur/destinataire partageant la même horloge, depuis trois points de présence européens ; corrélation par traces OpenTelemetry (`traceparent`) |
+| NFR-PERF-02 | Latence d'acquittement de `POST /v1/messages` vue du terminal | p99 < 150 ms (budget 115 ms, marge 35 ms) | Sondes synthétiques ; métriques RUM du client web |
+| NFR-PERF-03 | Durée de traitement serveur de `POST /v1/messages`, mesurée par Envoy | p99 < 50 ms (part Envoy de L2, puis L3 à L5 : 45 ms au plus) | Histogrammes Envoy exportés par OpenTelemetry ; test de charge à 5 000 msg/s |
+| NFR-PERF-04 | Débit soutenu | 5 000 msg/s pendant 1 h avec NFR-PERF-01 respectée, y compris après perte d'une AZ | Test de charge avec arrêt d'une AZ en cours de palier |
+| NFR-PERF-05 | Synchronisation différentielle `GET /v1/sync` avec `limit=100` et `wait_seconds=0` | p99 < 100 ms côté serveur, soit la moitié du budget de bout en bout | Test de charge ciblé ; histogrammes Envoy |
+| NFR-PERF-06 | Traitement client d'une trame reçue : déchiffrement MLS dans le Web Worker, écriture IndexedDB, rendu | p95 < 50 ms sur le terminal de référence (mobile milieu de gamme) | Banc de performance client automatisé ; métriques RUM |
+| NFR-PERF-07 | Affichage des conversations au démarrage hors ligne, depuis IndexedDB | p75 < 1 s sur le terminal de référence | Banc de performance client, réseau coupé |
+
+### 4.3 Capacité et élasticité
+
+| ID | Exigence | Seuil | Vérification |
+| --- | --- | --- | --- |
+| NFR-SCAL-01 | Connexions WebSocket simultanées | 150 000, maintenues après reconnexion sur 2 AZ en cas de perte d'une AZ | Test de connexions massives avec arrêt d'une AZ |
+| NFR-SCAL-02 | Diffusion dans un groupe de taille maximale | NFR-PERF-01 respectée pour une diffusion vers 750 terminaux (H-15) | Test de charge sur un groupe de 500 membres |
+| NFR-SCAL-03 | Réaction de l'autoscaling KEDA sur le lag Kafka | Déclenchement à 5 000 messages de lag par groupe de consommateurs (1 s de production nominale, la moitié du seuil N1) ; nouveaux pods prêts en moins de 30 s sur nœuds disponibles | Test d'injection de charge en créneau ; métriques KEDA |
+| NFR-SCAL-04 | Absence d'état local non reconstructible dans les services applicatifs | 0 perte de donnée lors de l'arrêt brutal d'un pod quelconque | Test de chaos : arrêt aléatoire de pods sous charge, contrôle de cohérence |
+
+### 4.4 Disponibilité
+
+| ID | Exigence | Seuil | Vérification |
+| --- | --- | --- | --- |
+| NFR-DISP-01 | SLO de disponibilité (voir §5) | 99,95 % sur 30 jours glissants | Calcul continu des SLI-01 et SLI-02 |
+| NFR-DISP-02 | SLA contractuel | 99,9 % par mois civil | Rapport mensuel issu des mêmes SLI |
+| NFR-DISP-03 | Indépendance de l'acceptation des messages vis-à-vis de PostgreSQL | 0 erreur 5xx sur `POST /v1/messages` pendant une promotion Patroni | Test de chaos : arrêt du primaire à 5 000 msg/s |
+| NFR-DISP-04 | Aucune fenêtre de maintenance interrompant le service | Mises à jour exclusivement progressives (rolling, canary) | Revue des procédures de déploiement ; SLI pendant les déploiements |
+
+### 4.5 Résilience et cohérence
+
+| ID | Exigence | Seuil | Vérification |
+| --- | --- | --- | --- |
+| NFR-RES-01 | RPO et RTO par scénario de panne | Valeurs du tableau du §6 | Exercices de reprise trimestriels, un scénario au moins par exercice |
+| NFR-RES-02 | Idempotence de l'envoi | Une même `Idempotency-Key` rejouée par un même terminal renvoie le même `msg_id` pendant toute la rétention serveur (30 jours, H-09) ; 0 doublon visible | Tests de propriétés avec rejeu, coupure réseau et perte de Redis |
+| NFR-RES-03 | Ordre et complétude de la synchronisation | Tous les terminaux observent les messages d'une conversation dans l'ordre des `msg_id` ; aucun message n'apparaît sous le curseur de synchronisation d'un terminal | Tests de propriétés sous injection de fautes (latence, partition, redémarrage de producteurs) |
+| NFR-RES-04 | Mode dégradé explicite pour Redis, Centrifugo, Kafka, PostgreSQL et Bastion / VPN | 100 % des dépendances critiques couvertes par la matrice FMEA de `docs/03-donnees-et-flux.md` (à venir) | Journées de chaos trimestrielles |
+| NFR-RES-05 | Absorption d'une tempête de reconnexions | 150 000 reconnexions absorbées en 30 s au plus, à 5 000 nouvelles connexions/s au plus ; 50 000 en 10 s au plus après perte d'une AZ | Test de reconnexion massive ; métriques Envoy et Centrifugo |
+| NFR-RES-06 | Délestage progressif | Niveaux N1, N2 et N3 déclenchés à 10 000, 50 000 et 200 000 messages de lag Kafka, soit 2 s, 10 s et 40 s de production nominale | Test d'injection de lag ; contrôle des actions décrites dans [02](02-architectures-couplees.md) |
+| NFR-RES-07 | Repli automatique en long-polling | Bascule en 10 s au plus après échec de la connexion WebSocket (2 tentatives de 5 s) | Test client avec WebSocket bloqué par un proxy |
+
+### 4.6 Sécurité
+
+| ID | Exigence | Seuil | Vérification |
+| --- | --- | --- | --- |
+| NFR-SEC-01 | Chiffrement des flux externes | TLS 1.3 exclusivement (RFC 8446), sans 0-RTT | Analyse TLS automatisée hebdomadaire de toutes les adresses publiques |
+| NFR-SEC-02 | Chiffrement et authentification des flux intra-cluster | 100 % des flux en mTLS avec identité SPIFFE ; durée de vie des SVID ≤ 1 h | Audit des flux Cilium Hubble : 0 flux en clair entre charges de travail |
+| NFR-SEC-03 | Authentification des utilisateurs | OAuth 2.1 avec PKCE (S256) ; jetons d'accès liés par DPoP (RFC 9449), durée de vie ≤ 5 min ; rotation des jetons de rafraîchissement | Tests de conformité ; rejeu d'un jeton depuis un autre terminal refusé |
+| NFR-SEC-04 | Confidentialité du contenu | Le serveur ne stocke ni ne journalise aucun contenu en clair (MLS, RFC 9420) | Revue des schémas et des contrats ; analyse des journaux par motifs |
+| NFR-SEC-05 | Surface exposée sur Internet | Seuls TCP 443, UDP 443 (plan Public) et UDP 51820 (WireGuard) sont joignables ; aucun port d'administration, de métrique ou de console | Balayage externe continu de toutes les adresses publiques |
+| NFR-SEC-06 | Accès privilégiés | 100 % des accès d'exploitation par VPN WireGuard (certificat et MFA) puis Bastion ; 100 % des sessions enregistrées | Contrôle mensuel par échantillonnage des enregistrements |
+| NFR-SEC-07 | Isolement d'un pod compromis | < 2 s entre la détection Falco et l'application de la quarantaine réseau | Test mensuel d'intrusion simulée ; mesure entre l'horodatage de l'événement et l'application de la politique |
+| NFR-SEC-08 | Protection des données au repos | Clés maîtresses dans AWS KMS (HSM FIPS 140-3 niveau 3) ; AES-256-GCM pour S3 et pour l'IndexedDB du client (clé WebCrypto non extractible) ; volumes EBS chiffrés par KMS | Règles AWS Config ; revue du code client |
+| NFR-SEC-09 | Conformité applicative | OWASP ASVS 5.0 niveau 2, niveau 3 pour l'authentification, la gestion de session et la cryptographie ; couverture de l'OWASP API Security Top 10 (2023) | Audit avant mise en production ; tests dynamiques dans la chaîne d'intégration |
+| NFR-SEC-10 | Pièces jointes | ≤ 100 Mio par fichier ; URL pré-signées valides 300 s ; purge des objets orphelins après 24 h | Tests d'API ; contrôle quotidien des objets non référencés |
+| NFR-SEC-11 | Limitation de débit | Toute réponse d'API porte `RateLimit-Limit`, `RateLimit-Remaining` et `RateLimit-Reset` ; tout refus 429 porte `Retry-After` | Tests de contrat sur le schéma OpenAPI |
+
+### 4.7 Protection des données personnelles
+
+| ID | Exigence | Seuil | Vérification |
+| --- | --- | --- | --- |
+| NFR-PRIV-01 | Localisation des données | 100 % des données, sauvegardes et journaux dans des régions AWS de l'Union européenne | Politique de contrôle de service AWS Organizations refusant les autres régions ; règles AWS Config |
+| NFR-PRIV-02 | Minimisation | Métadonnées de message conservées 30 jours (H-09) ; journaux applicatifs sans contenu ni jeton | Revue des schémas de journaux ; analyse automatique par motifs |
+| NFR-PRIV-03 | Effacement d'un compte | Suppression des données serveur sous 30 jours, dans la limite des obligations légales de conservation des journaux | Test de bout en bout de la procédure ; registre des traitements |
+
+### 4.8 Observabilité
+
+| ID | Exigence | Seuil | Vérification |
+| --- | --- | --- | --- |
+| NFR-OBS-01 | Propagation du contexte de trace | 100 % des requêtes et des enregistrements Kafka portent l'en-tête W3C `traceparent` | Tests de contrat ; contrôle d'échantillons dans ClickHouse |
+| NFR-OBS-02 | Échantillonnage des traces | Conservation de 100 % des traces en erreur ou de durée > 200 ms (seuil du SLO), 1 % des autres, soit 200 traces/s au pic (20 000 req/s × 1 %) | Revue de configuration du Collector ; volumétrie ClickHouse |
+| NFR-OBS-03 | Synchronisation des horloges | Écart ≤ 1 ms sur tous les nœuds (Amazon Time Sync Service, chrony), condition de la monotonie des UUIDv7 et du filigrane de stabilité | Métrique d'écart chrony avec alerte |
+| NFR-OBS-04 | Journal d'audit | Événements de sécurité et d'administration scellés sur S3 Object Lock en mode conformité pendant 365 jours (voir PO-04) | Contrôle de configuration du compartiment ; test de suppression refusée |
+
+### 4.9 Coût, maintenabilité et compatibilité
+
+| ID | Exigence | Seuil | Vérification |
+| --- | --- | --- | --- |
+| NFR-COST-01 | Budget d'infrastructure | < 15 000 € par mois, soit < 0,015 € / MAU / mois ; modèle détaillé dans `docs/04-securite-mitre-finops.md` (à venir) | Rapport mensuel AWS Cost Explorer par étiquette de contexte ; détection d'anomalies |
+| NFR-MAINT-01 | Primauté des contrats | 0 changement incompatible des contrats OpenAPI et AsyncAPI sans nouvelle version majeure | Détection des ruptures de contrat dans la chaîne d'intégration |
+| NFR-MAINT-02 | Indépendance des déploiements | Chaque unité déployable est livrée sans redéploiement des autres | Revue de la chaîne de déploiement |
+| NFR-MAINT-03 | Infrastructure décrite par le code | 100 % des ressources AWS et Kubernetes créées depuis un dépôt versionné ; 0 modification manuelle en production | Détection de dérive quotidienne |
+| NFR-COMP-01 | Navigateurs supportés | Deux dernières versions majeures de Chrome, Edge, Firefox et Safari (bureau et iOS) | Matrice de tests automatisés |
+| NFR-UX-01 | Accessibilité | WCAG 2.2 niveau AA (référentiel RGAA pour la France) | Audit d'accessibilité avant mise en production |
+
+## 5. Engagements SLO et SLA
+
+### 5.1 Indicateurs
+
+| ID | Indicateur | Définition | Point de mesure |
+| --- | --- | --- | --- |
+| SLI-01 | Disponibilité de l'envoi | Part des requêtes `POST /v1/messages` valides servies sans erreur 5xx ; les réponses 4xx, dont 429, sont exclues du dénominateur | Envoy, complété par les sondes synthétiques pour les pannes en amont d'Envoy |
+| SLI-02 | Disponibilité de la synchronisation | Même définition pour `GET /v1/sync` | Envoy et sondes synthétiques |
+| SLI-03 | Latence de bout en bout | p99 de la mesure définie au §4.1 | Sondes synthétiques |
+
+### 5.2 Objectifs et budget d'erreur
+
+| ID | Objectif | Fenêtre | Budget d'erreur |
+| --- | --- | --- | --- |
+| SLO-01 | SLI-01 ≥ 99,95 % | 30 jours glissants | 0,05 % × 43 200 min = 21,6 min d'indisponibilité équivalente |
+| SLO-02 | SLI-02 ≥ 99,95 % | 30 jours glissants | 21,6 min |
+| SLO-03 | SLI-03 < 200 ms | 30 jours glissants | Non applicable (seuil de percentile) |
+| SLA | SLI-01 et SLI-02 ≥ 99,9 % | Mois civil | 0,1 % × 43 200 min = 43,2 min (mois de 30 jours) |
+
+L'écart entre SLO et SLA laisse 21,6 minutes par mois pour absorber une dérive avant toute pénalité contractuelle. Les modalités de pénalité relèvent du contrat et ne sont pas traitées ici.
+
+### 5.3 Politique de budget d'erreur et alertes
+
+| Consommation du budget mensuel | Conséquence |
+| --- | --- |
+| 2 % en 1 h (taux de combustion 14,4) | Astreinte appelée immédiatement |
+| 5 % en 6 h (taux de combustion 6) | Astreinte appelée immédiatement |
+| 10 % en 3 jours (taux de combustion 1) | Ticket traité en heures ouvrées |
+| 50 % avant le quinzième jour | Gel des déploiements à risque, priorité aux actions de fiabilité |
+| 100 % | Gel des évolutions fonctionnelles jusqu'au retour sous l'objectif |
+
+Chaque alerte de combustion est confirmée par une fenêtre courte (5 min pour la fenêtre de 1 h, 30 min pour celle de 6 h) afin d'éviter les alertes résiduelles après résolution.
+
+## 6. RPO et RTO par scénario de panne
+
+Le RPO porte sur les messages acquittés, les pointeurs et les métadonnées. Le RTO est mesuré jusqu'au retour des SLI-01 et SLI-02 au-dessus de l'objectif.
+
+| ID | Scénario | RPO | RTO | Mécanisme et calcul |
+| --- | --- | --- | --- | --- |
+| S-01 | Perte d'un pod applicatif | 0 | < 10 s | Sondes de disponibilité (3 échecs à 2 s) et détection de valeurs aberrantes par Envoy ; le terminal rejoue avec la même `Idempotency-Key` |
+| S-02 | Perte d'un nœud | 0 | < 10 s en HTTP ; ≤ 30 s en WebSocket | Éjection par Envoy en quelques secondes ; reconnexion des terminaux dans la fenêtre de 30 s (NFR-RES-05) |
+| S-03 | Perte du primaire PostgreSQL | 0 | < 10 s | Réplication synchrone stricte, promotion Patroni ; l'envoi n'est pas interrompu grâce à l'écriture log-first (NFR-DISP-03) |
+| S-04 | Perte d'un broker Kafka | 0 | < 10 s | `acks=all`, facteur de réplication 3, `min.insync.replicas=2` ; élection de leader KRaft et rejeu par le producteur idempotent. Objectif aligné sur celui de PostgreSQL |
+| S-05 | Perte du primaire Redis | Sans objet | 0 en mode dégradé ; ≤ 60 s en nominal | Redis ne porte aucune donnée de référence : l'idempotence est garantie en dernier ressort par PostgreSQL, Centrifugo bascule les terminaux sur `GET /v1/sync` |
+| S-06 | Indisponibilité totale de Centrifugo | 0 | ≤ 10 s | Repli en long-polling (NFR-RES-07) ; aucun message n'est détenu par Centrifugo |
+| S-07 | Perte d'une AZ | 0 | ≤ 60 s | Détection ≤ 20 s (2 contrôles de santé à 10 s) ; promotions PostgreSQL et Kafka < 10 s, en parallèle ; reconnexion de 50 000 terminaux en 10 s à 5 000 connexions/s ; total ≤ 40 s, marge 20 s |
+| S-08 | Perte de la région primaire | ≤ 1 s | ≤ 30 min | Voir DEC-02 : décision et déclenchement ≤ 10 min, promotion des données ≤ 10 min, montée en charge et bascule du trafic ≤ 10 min. Exception sur les pièces jointes : voir PO-02 |
+| S-09 | Perte du VPN ou du Bastion | Sans objet | ≤ 15 min | Aucun effet sur le plan Public ; reconstruction depuis une image durcie par groupe d'autoscaling, en moins de 5 min, puis contrôles d'intégrité ; procédure de bris de glace documentée |
+| S-10 | Corruption logique ou erreur humaine | ≤ 60 s | ≤ 4 h | Restauration PITR par archivage WAL (`archive_timeout` de 60 s) ; 3,24 To (H-10) à 500 Mo/s = 1 h 48 min, puis rejeu WAL et Kafka (7 jours, H-11) ; total ≤ 4 h |
+
+### DEC-02 — Région primaire à Paris, région de reprise à Francfort en pilot light
+
+Décision : la région primaire est `eu-west-3` (Paris), sur 3 AZ. La région de reprise est `eu-central-1` (Francfort), en pilot light : réplication continue des données, calcul minimal. La réplication combine MirrorMaker 2 pour les topics `msg` et `read_pointers` (retard surveillé, alerte à 500 ms), un réplica PostgreSQL asynchrone inter-régions et la réplication S3 inter-régions. Les deux régions sont derrière les mêmes adresses anycast AWS Global Accelerator ; la bascule est une décision humaine qui modifie la répartition du trafic, sans changement DNS. Après promotion, `messaging-writer` rejoue le topic `msg` répliqué depuis la dernière position persistée ; l'écriture est idempotente sur le `msg_id`.
+
+| Axe | Justification |
+| --- | --- |
+| Latence | Aucune écriture synchrone inter-régions sur le chemin critique : le budget de 25 ms de L5 reste intra-régional. Paris et Francfort sont distants d'environ 10 ms, ce qui permet un retard de réplication très inférieur à la seconde. |
+| Sécurité | Les deux régions sont dans l'Union européenne (NFR-PRIV-01). La bascule manuelle évite un double primaire en cas de partition entre régions. |
+| FinOps | Le pilot light limite le coût permanent au stockage répliqué, à un cluster Kafka réduit et à un réplica PostgreSQL, sans dupliquer la flotte applicative. Le chiffrage figure dans `docs/04-securite-mitre-finops.md` (à venir). |
+| Complexité d'implémentation | Le RPO ≤ 1 s repose sur une seule grandeur surveillée, le retard de MirrorMaker 2. La procédure de reprise est scriptée et exercée chaque trimestre. Un actif-actif multi-région imposerait un ordonnancement global des Commits MLS et des `msg_id`, hors de portée de la cible de 12 semaines. |
+
+Alternatives écartées : actif-actif multi-région (ordonnancement global, coût doublé) ; sauvegarde et restauration seules (RPO ≤ 1 s inatteignable) ; warm standby à pleine capacité (coût permanent sans bénéfice sur le RTO de 30 min).
+
+## 7. Matrices de conformité
+
+Statuts : « Couvert » (mécanisme d'architecture identifié et vérifiable), « Partiel » (complément organisationnel requis), « Délégué » (responsabilité du fournisseur cloud au titre du modèle de responsabilité partagée), « Hors architecture » (processus organisationnel).
+
+### 7.1 ISO/IEC 25010:2023
+
+| Caractéristique | Sous-caractéristiques visées | Exigences | Mécanismes d'architecture | Statut |
+| --- | --- | --- | --- | --- |
+| Adéquation fonctionnelle | Complétude, exactitude | NFR-RES-02, NFR-RES-03 | Idempotence par `client_msg_id`, filigrane de stabilité, pointeurs High-Water Mark | Couvert |
+| Efficacité de performance | Comportement temporel, utilisation des ressources, capacité | NFR-PERF-01 à 07, NFR-SCAL-01 à 03 | Budget de latence par segment, écriture log-first, autoscaling KEDA, nœuds Graviton | Couvert |
+| Compatibilité | Coexistence, interopérabilité | NFR-COMP-01, NFR-MAINT-01 | Contrats OpenAPI 3.1.0 et AsyncAPI 3.0.0, MLS normalisé, Web Push normalisé | Couvert |
+| Capacité d'interaction | Accessibilité, protection contre les erreurs de l'utilisateur | NFR-UX-01, NFR-PERF-07 | Offline-first, file d'émission locale, accessibilité WCAG 2.2 AA | Partiel |
+| Fiabilité | Disponibilité, tolérance aux pannes, récupérabilité | NFR-DISP-01 à 04, NFR-RES-01 à 07 | 3 AZ, Patroni synchrone strict, Kafka répliqué, modes dégradés, région de reprise | Couvert |
+| Sécurité | Confidentialité, intégrité, non-répudiation, authenticité, imputabilité, résistance | NFR-SEC-01 à 11, NFR-OBS-04 | MLS, DPoP, mTLS SPIFFE, OPA, Falco, journal WORM | Couvert |
+| Maintenabilité | Modularité, modifiabilité, testabilité | NFR-MAINT-01 à 03 | Bounded contexts (DEC-01), primauté des contrats, infrastructure décrite par le code | Couvert |
+| Flexibilité | Adaptabilité, scalabilité, installabilité | NFR-SCAL-03, NFR-SCAL-04 | Services sans état, KEDA, conteneurs ARM64 multi-AZ | Couvert |
+| Sûreté | Contraintes opérationnelles, retour à un état sûr | NFR-RES-06, NFR-SEC-07 | Délestage N1 à N3, quarantaine réseau automatique | Couvert |
+
+### 7.2 ISO/IEC 27001:2022, annexe A
+
+La matrice retient les mesures sur lesquelles l'architecture a une incidence directe. Les mesures physiques (thème 7) sont déléguées à AWS au titre de 5.23.
+
+| Mesure | Intitulé | Mise en œuvre | Exigences | Statut |
+| --- | --- | --- | --- | --- |
+| 5.15 | Contrôle d'accès | OAuth 2.1 + PKCE, OPA, contrôle d'appartenance objet dans chaque service | NFR-SEC-03 | Couvert |
+| 5.17 | Informations d'authentification | Jetons courts liés par DPoP ; MFA WebAuthn pour l'exploitation | NFR-SEC-03, NFR-SEC-06 | Couvert |
+| 5.23 | Sécurité des services cloud | Région UE, politiques de contrôle de service, modèle de responsabilité partagée documenté | NFR-PRIV-01 | Partiel |
+| 5.24 à 5.26 | Gestion des incidents | Détection Falco et Suricata, quarantaine automatique, astreinte | NFR-SEC-07 | Partiel |
+| 5.28 | Collecte des preuves | Pods mis en quarantaine conservés pour analyse, enregistrements de session et journaux WORM | NFR-OBS-04 | Couvert |
+| 5.30 | Préparation des TIC à la continuité | Scénarios S-01 à S-10, région de reprise (DEC-02), exercices trimestriels | NFR-RES-01 | Couvert |
+| 5.33 | Protection des enregistrements | S3 Object Lock en mode conformité | NFR-OBS-04 | Couvert |
+| 5.34 | Vie privée et protection des données personnelles | Chiffrement de bout en bout, minimisation, effacement | NFR-PRIV-01 à 03 | Partiel |
+| 6.7 | Travail à distance | Plan Public conçu pour des terminaux non maîtrisés ; exploitation à distance par WireGuard et Bastion | NFR-SEC-03, NFR-SEC-06 | Couvert |
+| 8.1 | Terminaux des utilisateurs | IndexedDB chiffré, clé non extractible, effacement cryptographique à la révocation | NFR-SEC-08 | Couvert |
+| 8.2 | Droits d'accès privilégiés | Comptes nominatifs à privilèges limités dans le temps, rebond obligatoire par le Bastion | NFR-SEC-06 | Couvert |
+| 8.3 | Restriction d'accès à l'information | Chiffrement MLS, autorisation objet, schémas privés par contexte | NFR-SEC-04 | Couvert |
+| 8.5 | Authentification sécurisée | TLS 1.3, DPoP, mTLS SPIFFE | NFR-SEC-01 à 03 | Couvert |
+| 8.6 | Dimensionnement | Hypothèses H-01 à H-17, capacité N+1 par AZ (H-06), KEDA | NFR-SCAL-01 à 03 | Couvert |
+| 8.8 | Gestion des vulnérabilités techniques | Analyse des images, mises à jour progressives, balayage externe | NFR-SEC-05 | Partiel |
+| 8.9 | Gestion des configurations | Infrastructure décrite par le code, détection de dérive | NFR-MAINT-03 | Couvert |
+| 8.12 | Prévention de la fuite de données | Aucun contenu en clair côté serveur ; politiques de sortie Cilium par nom de domaine | NFR-SEC-04 | Couvert |
+| 8.13 | Sauvegarde des informations | Archivage WAL et PITR, rétention Kafka, réplication inter-régions | NFR-RES-01 | Couvert |
+| 8.14 | Redondance des moyens de traitement | 3 AZ, capacité installée de 7 500 msg/s (H-06) | NFR-PERF-04 | Couvert |
+| 8.15 | Journalisation | OpenTelemetry, Loki, ClickHouse, journal d'audit WORM | NFR-OBS-01, NFR-OBS-04 | Couvert |
+| 8.16 | Activités de surveillance | Falco eBPF, Suricata, alertes de combustion du budget d'erreur | NFR-SEC-07 | Couvert |
+| 8.17 | Synchronisation des horloges | Amazon Time Sync Service, écart ≤ 1 ms | NFR-OBS-03 | Couvert |
+| 8.20 à 8.22 | Sécurité, services et cloisonnement des réseaux | Plans d'accès séparés, politiques Cilium par identité, matrice des flux de [02](02-architectures-couplees.md) | NFR-SEC-02, NFR-SEC-05 | Couvert |
+| 8.24 | Utilisation de la cryptographie | TLS 1.3, MLS, AES-256-GCM, KMS FIPS 140-3 niveau 3 | NFR-SEC-01, NFR-SEC-08 | Couvert |
+| 8.25 à 8.29 | Développement et tests sécurisés | ASVS 5.0, primauté des contrats, tests dynamiques | NFR-SEC-09, NFR-MAINT-01 | Partiel |
+| 8.31 | Séparation des environnements | Comptes AWS distincts par environnement et compte dédié aux journaux | NFR-OBS-04 | Couvert |
+| 8.32 | Gestion des changements | Déploiements progressifs, gel sur budget d'erreur | NFR-DISP-04 | Couvert |
+| 5.1 à 5.6, 6.1 à 6.6 | Politiques, rôles, ressources humaines | Processus de l'organisation | Aucune | Hors architecture |
+
+### 7.3 AWS Well-Architected Framework
+
+| Pilier | Principes appliqués | Mécanismes | Exigences | Écart résiduel |
+| --- | --- | --- | --- | --- |
+| Excellence opérationnelle | Opérations décrites par le code, changements fréquents et réversibles, apprentissage sur incident | Infrastructure décrite par le code, déploiements progressifs, SLO et budget d'erreur, revues post-incident | NFR-MAINT-02, NFR-MAINT-03, NFR-DISP-04 | Procédures d'exploitation à rédiger en phase 4 |
+| Sécurité | Identité forte, traçabilité, sécurité à chaque couche, protection des données en transit et au repos | Zero Trust, DPoP, SPIFFE, OPA, MLS, KMS, Falco, Suricata, WORM | NFR-SEC-01 à 11 | Couverture MITRE ATT&CK à produire (prompt 4) |
+| Fiabilité | Reprise automatique, test des procédures de reprise, mise à l'échelle horizontale | 3 AZ, Patroni, Kafka répliqué, modes dégradés, région de reprise | NFR-DISP-01 à 03, NFR-RES-01 à 07 | Bascule régionale manuelle (choix assumé, DEC-02) |
+| Efficacité de performance | Architectures sans serveur ou élastiques, expérimentation, sympathie mécanique | Graviton ARM64, HTTP/3, KEDA, écriture log-first | NFR-PERF-01 à 07 | Mesures de référence à établir en phase 2 |
+| Optimisation des coûts | Modèle de consommation, mesure de l'efficacité, attribution des dépenses | KEDA, pilot light, étiquetage par contexte, Graviton | NFR-COST-01 | Modèle FinOps à produire (prompt 4) |
+| Durabilité | Maximisation de l'utilisation, matériel efficient | Graviton, autoscaling, rétentions bornées (H-09, H-11) | NFR-SCAL-03 | Indicateurs carbone non suivis à ce stade |
+
+## 8. Points ouverts
+
+| ID | Sujet | Proposition | Arbitrage attendu |
+| --- | --- | --- | --- |
+| PO-01 | Rétention serveur de 30 jours (H-09) | Conserver 30 jours, l'historique de long terme restant sur les terminaux | Produit et DPO |
+| PO-02 | RPO des pièces jointes en cas de perte de région | La réplication S3 avec Replication Time Control garantit 99,99 % des objets en 15 min, au-delà du RPO de 1 s fixé au §4 de [CLAUDE.md](../CLAUDE.md). Le terminal émetteur conserve le chiffré jusqu'à confirmation de réplication, ou le périmètre du RPO exclut explicitement les pièces jointes | Architecture et produit ; évolution éventuelle de [CLAUDE.md](../CLAUDE.md) |
+| PO-03 | Qualification SecNumCloud | Non visée : l'hébergement AWS est acté. Le chiffrement de bout en bout et la maîtrise des clés par KMS limitent l'exposition aux législations extraterritoriales | RSSI et direction juridique |
+| PO-04 | Durée de conservation du journal d'audit | 365 jours en mode conformité, à confirmer au regard des obligations de conservation des données de connexion | DPO et direction juridique |
