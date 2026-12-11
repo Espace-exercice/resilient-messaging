@@ -2,12 +2,12 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Livré (prompt 1) |
+| Statut | Livré (prompt 1), révisé (prompt 2 : arbitrages de résilience) |
 | Référentiel | [CLAUDE.md](../CLAUDE.md) |
-| Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md) |
-| Identifiants introduits | `DEC-03` à `DEC-14`, `F-xx` (flux autorisés), `FX-xx` (flux interdits) |
+| Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [03 — Données et flux](03-donnees-et-flux.md) |
+| Identifiants introduits | `DEC-03` à `DEC-15`, `F-xx` (flux autorisés), `FX-xx` (flux interdits) |
 
-Ce document décrit l'assemblage des composants. Il s'appuie sur les hypothèses `H-xx` et les exigences `NFR-xxx-xx` de [01 — Cadrage et NFR](01-cadrage-et-nfr.md). Le modèle de données, le partitionnement et les séquences détaillées relèvent de `docs/03-donnees-et-flux.md` (à venir) ; les contrats d'interface relèvent de `api/openapi.yaml` et `api/asyncapi.yaml` (prompt 3).
+Ce document décrit l'assemblage des composants. Il s'appuie sur les hypothèses `H-xx` et les exigences `NFR-xxx-xx` de [01 — Cadrage et NFR](01-cadrage-et-nfr.md). Le modèle de données, le partitionnement et les séquences détaillées relèvent de [03 — Données et flux](03-donnees-et-flux.md) ; les contrats d'interface relèvent de `api/openapi.yaml` et `api/asyncapi.yaml` (prompt 3).
 
 ## 1. Clés de lecture
 
@@ -29,6 +29,7 @@ flowchart TB
 
     subgraph P1["P1 Distribution et load balancing edge"]
         DNS["Route 53<br/>Anycast DNS, DNSSEC"]
+        CDN["CloudFront<br/>ressources statiques"]
         GA["Global Accelerator<br/>adresses IP anycast"]
         NLB["NLB<br/>TCP 443, UDP 443"]
         CIL["Cilium L4<br/>eBPF, Maglev"]
@@ -63,6 +64,7 @@ flowchart TB
     end
 
     TERM -->|"DNS"| DNS
+    TERM -->|"application web"| CDN
     TERM -->|"HTTPS, HTTP/3, WSS"| GA
     GA --> NLB --> CIL --> ENV
     ENV -->|"ext_authz"| OPA
@@ -168,11 +170,12 @@ Séquence d'accès :
 
 | Composant | Rôle | Configuration structurante |
 | --- | --- | --- |
-| Route 53 | Anycast DNS faisant autorité, signature DNSSEC | Enregistrements pointant vers les adresses Global Accelerator, TTL long (3 600 s) puisque la bascule régionale ne change pas les adresses |
+| Route 53 | Anycast DNS faisant autorité, signature DNSSEC | Enregistrements de l'API pointant vers les adresses Global Accelerator, que la bascule régionale ne modifie pas ; TTL de 300 s, pour pouvoir activer un chemin de repli en cas d'attaque applicative volumétrique (PO-06) |
 | AWS Global Accelerator | Deux adresses IP anycast, entrée sur le réseau AWS au point de présence le plus proche, protection AWS Shield Standard | Groupes de points de terminaison dans les deux régions (DEC-02) ; répartition du trafic à 0 % sur la région de reprise hors bascule |
 | Network Load Balancer | Répartition L4 vers les nœuds edge | Écouteurs TCP 443 et UDP 443 ; contrôles de santé toutes les 10 s |
 | Cilium | Répartition L4 eBPF (remplacement de kube-proxy, accélération XDP) vers les pods Envoy, politiques réseau par identité | Hachage cohérent Maglev : l'ajout ou le retrait d'un pod Envoy ne redistribue qu'une fraction minimale des connexions longues |
 | Envoy (edge) | Terminaison TLS 1.3 et HTTP/3, WAF, limitation de débit, appel d'autorisation OPA, routage vers les services et Centrifugo | Voir §4.2 |
+| CloudFront | Distribution des seules ressources statiques du client web (HTML, JavaScript, CSS, module WebAssembly MLS) | Origine S3 privée, fichiers versionnés et immuables, intégrité des sous-ressources et politique de sécurité du contenu strictes (DEC-15) |
 
 ### 4.2 Chaîne de traitement dans Envoy
 
@@ -189,9 +192,9 @@ Les filtres s'exécutent dans cet ordre ; une requête rejetée par un filtre n'
 
 L'adresse IP source du terminal doit être préservée jusqu'à Envoy pour les filtres 1 et 3. Le mécanisme (préservation native de Global Accelerator ou PROXY protocol v2 sur le NLB) est validé par test en phase 1, en particulier pour le trafic QUIC sur UDP.
 
-### DEC-03 — Chaîne d'entrée Route 53, Global Accelerator, NLB, Cilium, Envoy, sans CDN
+### DEC-03 — Chaîne d'entrée Route 53, Global Accelerator, NLB, Cilium, Envoy, sans CDN sur le chemin d'API
 
-Décision : le trafic du plan Public suit la chaîne Route 53, Global Accelerator, NLB, Cilium, Envoy. Aucun CDN ni pare-feu applicatif managé n'est placé en amont : ni CloudFront ni AWS WAF ne figurent sur le chemin.
+Décision : le trafic d'API et de WebSocket du plan Public suit la chaîne Route 53, Global Accelerator, NLB, Cilium, Envoy. Aucun CDN ni pare-feu applicatif managé n'est placé en amont de ce chemin. La protection volumétrique réseau (L3 et L4) est assurée par AWS Shield sur les adresses Global Accelerator, indépendamment du WAF. Les ressources statiques du client suivent un chemin distinct (DEC-15). L'équivalence fonctionnelle du WAF embarqué et la justification de l'absence de CDN sur le chemin d'API sont développées aux §4.5 et §4.6.
 
 | Axe | Justification |
 | --- | --- |
@@ -246,6 +249,41 @@ Décision : le lag Kafka est le signal unique de délestage, et chaque niveau sa
 | Sécurité | Le plafonnement de l'admission (N3) borne aussi l'effet d'une inondation applicative qui aurait franchi la limitation de débit par utilisateur. |
 | FinOps | Le délestage évite de dimensionner la flotte pour des pics rares : la capacité installée reste à 7 500 msg/s (H-06). |
 | Complexité d'implémentation | Un seul signal, déjà exposé pour KEDA, et des actions de configuration sans code spécifique par niveau, hormis le contrôleur. |
+
+### 4.5 Équivalence fonctionnelle du WAF embarqué
+
+Un WAF embarqué dans Envoy n'est pas équivalent par construction à un WAF managé. Le tableau compare, pour chaque capacité attendue, l'offre managée de référence (AWS WAF et ses groupes de règles managés), la mise en œuvre retenue et l'écart résiduel. Envoy est accepté comme WAF applicatif sous réserve du respect des exigences citées ; il ne remplace ni la protection DDoS réseau ni une infrastructure de distribution.
+
+| Capacité | Référence managée | Mise en œuvre retenue | Écart résiduel et traitement | Vérification |
+| --- | --- | --- | --- | --- |
+| Protection OWASP Top 10 | Groupes de règles managés : jeu de base, entrées malveillantes connues, injection SQL | Coraza avec OWASP CRS 4, niveau de paranoïa 2 sur les routes d'API ; exclusions limitées aux champs portant du chiffré MLS ; validation des requêtes contre le schéma OpenAPI (types, tailles, champs inconnus refusés) ; autorisation objet dans les services (DEC-06) | Couverture équivalente pour les injections et les entrées malformées ; meilleure sur le respect du contrat grâce à la validation de schéma | Tests dynamiques et jeu de charges OWASP rejoué à chaque version des règles |
+| Attaques automatisées | Contrôle des robots, listes de réputation d'adresses IP gérées par AWS, défis CAPTCHA | Listes de réputation publiques importées et rafraîchies toutes les heures ; règles CRS de détection des outils de balayage ; toute route `/v1/*` exige un jeton lié à une clé DPoP, donc un compte et un terminal enregistrés ; détection de force brute et défi anti-automate sur les parcours de connexion et d'inscription Keycloak | Pas d'empreinte comportementale du navigateur équivalente au contrôle des robots managé ; compensé par l'authentification obligatoire et liée au terminal | Campagne semestrielle d'automates : bourrage d'identifiants, énumération de comptes |
+| Limitation de débit | Règles de débit par adresse IP ou par clé agrégée | Trois étages : nouvelles connexions par écouteur, débit par adresse IP avant authentification, débit par utilisateur et par terminal après authentification (§4.2) ; en-têtes `RateLimit-*` et `Retry-After` | Équivalent, avec une granularité par terminal que la référence n'offre pas | NFR-SEC-11 ; tests de charge ciblés |
+| Attaques applicatives | Règles sur les corps surdimensionnés et les en-têtes anormaux, inspection du corps bornée en taille | Tailles maximales par route issues du contrat OpenAPI ; rejet des méthodes et en-têtes hors contrat ; délais de réception des en-têtes et du corps contre les attaques lentes ; gestionnaire de surcharge d'Envoy | Équivalent ; les attaques lentes sont mieux couvertes par les délais d'Envoy | Tests de robustesse par génération de requêtes à partir du contrat |
+| Mise à jour des règles | Mise à jour continue par AWS, sans action de l'exploitant | Version CRS épinglée dans le dépôt ; veille hebdomadaire des publications ; déploiement progressif (détection sur un pod canari, puis blocage) ; patch virtuel d'urgence par règle propre | La charge passe à l'équipe d'exploitation ; délais encadrés par NFR-SEC-12 | NFR-SEC-12 |
+| Observabilité et traçabilité | Journaux complets, échantillons de requêtes, métriques par règle | Journal d'audit Coraza (règle, gravité, extrait de requête expurgé de tout jeton) exporté par OpenTelemetry vers Loki ; métriques par règle dans ClickHouse ; corrélation par `traceparent` ; alerte sur variation brutale du taux de blocage | Équivalent | Contrôle mensuel des journaux ; NFR-OBS-01 |
+| Résistance aux attaques volumétriques | AWS Shield et capacité d'absorption du CDN en périphérie | L3 et L4 : AWS Shield Standard sur les adresses Global Accelerator, absorption par le réseau AWS. L7 : limitation de débit, gestionnaire de surcharge et autoscaling des pods Envoy, dans la limite de la capacité installée | Écart réel : une inondation HTTP distribuée qui dépasse la capacité de la flotte Envoy n'est pas absorbée en périphérie. Traitement par PO-06 : AWS Shield Advanced, chemin de repli pré-provisionné CloudFront et AWS WAF | Exercice de charge applicative ; arbitrage chiffré au prompt 4 |
+
+### 4.6 Absence de CDN sur le chemin d'API
+
+| Besoin | Analyse | Conclusion |
+| --- | --- | --- |
+| Latence | Les réponses d'API et les trames WebSocket sont propres à chaque utilisateur et chiffrées de bout en bout : aucune n'est cacheable, le taux de succès de cache serait nul. Un CDN ajouterait une terminaison TLS et un saut de proxy sans gain ; Global Accelerator assure déjà l'entrée sur le réseau AWS au plus près du terminal (segment L1), et HTTP/3 jusqu'à Envoy préserve la migration de connexion mobile. | Aucun gain de latence. |
+| Disponibilité | Un CDN sur le chemin d'API ajouterait une dépendance et une configuration supplémentaires dans le chemin de chaque requête. Global Accelerator bascule entre régions par répartition du trafic, sans dépendre des caches DNS. La contrepartie est l'absence d'absorption L7 en périphérie. | Aucun gain, hormis l'absorption L7, traitée à part (PO-06). |
+| Distribution géographique | La population cible est européenne, servie depuis Paris avec reprise à Francfort ; les utilisateurs hors d'Europe entrent par le point de présence Global Accelerator le plus proche et empruntent le réseau AWS. Les pièces jointes sont chiffrées et servies à quelques destinataires par des URL pré-signées de 300 s : leur mise en cache en périphérie n'apporte rien. | Le besoin de distribution porte sur les ressources statiques du client, traitées par DEC-15. |
+
+Ce choix est réexaminé si la part des utilisateurs situés hors de l'Union européenne dépasse 20 % des MAU (seuil de revue, mesuré par la géolocalisation des points de présence d'entrée).
+
+### DEC-15 — CloudFront pour les ressources statiques du client, et pour elles seules
+
+Décision : les ressources statiques du client web (HTML, JavaScript, CSS, module WebAssembly MLS, polices) sont distribuées par CloudFront depuis un compartiment S3 privé (Origin Access Control), avec des noms de fichiers versionnés et immuables. Le document HTML d'entrée a une durée de cache courte ; les autres fichiers une durée longue. Aucune requête d'API ni connexion WebSocket ne transite par CloudFront. Un groupe d'origines bascule automatiquement vers le compartiment répliqué de Francfort en cas d'erreur de l'origine principale.
+
+| Axe | Justification |
+| --- | --- |
+| Latence | Le premier chargement est servi en périphérie ; les chargements suivants le sont par le Service Worker, condition de NFR-PERF-07. |
+| Sécurité | Contenu public, sans donnée utilisateur ; intégrité des sous-ressources, politique de sécurité du contenu stricte et artefacts de construction signés empêchent la substitution de code. Shield Standard est inclus. |
+| FinOps | Volume faible : au plus un chargement par terminal et par jour, soit 500 000 DAU × 1,5 = 750 000 chargements, majoritairement servis par le cache du Service Worker. |
+| Complexité d'implémentation | Usage standard de CloudFront ; la chaîne de déploiement publie des fichiers versionnés et invalide le seul document d'entrée. |
 
 ## 5. P2 — Authentification, chiffrement et ségrégation
 
@@ -355,30 +393,30 @@ Tous les services sont écrits en Node.js/TypeScript, empaquetés en images ARM6
 
 | Unité | Bounded context | Interfaces exposées | Dépendances | Signal d'autoscaling KEDA |
 | --- | --- | --- | --- | --- |
-| `messaging-api` | BC-03 | `POST /v1/messages` | Redis, Kafka (`msg`), `conversation-api` | Requêtes par seconde |
+| `messaging-api` | BC-03 | `POST /v1/messages` | Redis, Kafka (`msg`), `conversation-api`, `attachments-api` (messages avec pièces jointes), `mls-directory` (Commits) | Requêtes par seconde |
 | `messaging-writer` | BC-03 | Aucune (consommateur) | Kafka (`msg`), PostgreSQL | Lag du groupe de consommateurs |
-| `sync-api` | BC-04 | `GET /v1/sync`, `POST /v1/delivery-acks`, `PUT /v1/conversations/{conversation_id}/read-pointer`, émission des jetons de souscription Centrifugo | PostgreSQL, Redis, Kafka (`read_pointers`) | Requêtes par seconde et requêtes de long-polling en attente |
+| `sync-api` | BC-04 | `GET /v1/sync`, `POST /v1/delivery-acks`, `PUT /v1/conversations/{conversation_id}/read-pointer`, émission des jetons de souscription Centrifugo | PostgreSQL (réplicas), Redis, Kafka (`read_pointers` en production, `msg` pour le réveil du long-polling) | Requêtes par seconde et requêtes de long-polling en attente |
 | `fanout-worker` | BC-04 | Aucune (consommateur) | Kafka (`msg`, `read_pointers`), Centrifugo, PostgreSQL (pointeurs) | Lag du groupe de consommateurs |
 | `conversation-api` | BC-02 | API de gestion des conversations et des membres ; API interne d'appartenance | PostgreSQL, Redis | Requêtes par seconde |
 | `mls-directory` | BC-05 | Publication et retrait de KeyPackages | PostgreSQL | Requêtes par seconde |
 | `device-registry` | BC-01 | Enregistrement et révocation des terminaux | PostgreSQL, Keycloak | Requêtes par seconde |
-| `attachments-api` | BC-06 | `POST /v1/attachments/presigned-url`, `GET /v1/attachments/{attachment_id}/download-url` | S3, `conversation-api` | Requêtes par seconde |
+| `attachments-api` | BC-06 | `POST /v1/attachments/presigned-url`, `GET /v1/attachments/{attachment_id}/download-url` ; API interne de contrôle des pièces jointes | S3 et ses notifications d'événements, PostgreSQL, `conversation-api`, Kafka (`msg`, marquage des références), Centrifugo (durabilité des pièces jointes) | Requêtes par seconde |
 | `attachments-janitor` | BC-06 | Aucune (tâche planifiée horaire) | S3, PostgreSQL | Planification |
 | `push-worker` | BC-07 | Aucune (consommateur) | Kafka (`msg`), Web Push, APNs, FCM | Lag du groupe de consommateurs |
 | `admin-api` | BC-09 | API d'administration, plan Privé uniquement | PostgreSQL, Keycloak | Aucun (2 réplicas fixes) |
 
-Pièces jointes (décision actée n° 9) : `attachments-api` contrôle la taille déclarée (100 Mio au plus), le type déclaré et l'appartenance avant d'émettre une URL de téléversement valable 300 s. Le caractère à usage unique est obtenu par une clé d'objet aléatoire et une écriture conditionnelle (`If-None-Match: *`) incluse dans la signature : une seconde écriture sur la même clé est refusée par S3. Le message MLS qui référence la pièce jointe déclare son `attachment_id` dans ses métadonnées en clair, ce qui permet au serveur de marquer l'objet comme référencé sans accéder au contenu. `attachments-janitor` supprime toutes les heures les objets non référencés depuis plus de 24 h ; une règle de cycle de vie S3 à 2 jours sert de filet de sécurité, la granularité journalière des règles de cycle de vie ne permettant pas de tenir seule le délai de 24 h.
+Pièces jointes (décision actée n° 9) : `attachments-api` contrôle la taille déclarée (100 Mio au plus), le type déclaré et l'appartenance avant d'émettre une URL de téléversement valable 300 s. Le caractère à usage unique est obtenu par une clé d'objet aléatoire et une écriture conditionnelle (`If-None-Match: *`) incluse dans la signature : une seconde écriture sur la même clé est refusée par S3. Le message MLS qui référence la pièce jointe déclare son `attachment_id` dans ses métadonnées en clair, ce qui permet au serveur de marquer l'objet comme référencé sans accéder au contenu. `attachments-janitor` supprime toutes les heures les objets non référencés depuis plus de 24 h ; une règle de cycle de vie S3 à 2 jours sert de filet de sécurité, la granularité journalière des règles de cycle de vie ne permettant pas de tenir seule le délai de 24 h. Conformément à la décision actée n° 9, `messaging-api` refuse un message dont une pièce jointe n'est pas présente et complète dans S3 ; le terminal émetteur conserve la copie chiffrée jusqu'à la confirmation de la réplication inter-régions (DEC-21 dans [03 — Données et flux](03-donnees-et-flux.md)).
 
 ### 6.2 Temps réel
 
 | Canal | Contenu | Contrôle d'accès |
 | --- | --- | --- |
-| `personal:#{user_id}` | Événements propres à l'utilisateur, dont `ReadPointer` pour la synchronisation entre ses terminaux | Le séparateur `#` active la restriction native de Centrifugo : seul l'utilisateur dont l'identifiant figure après `#` peut s'abonner |
+| `personal:#{user_id}` | Événements propres à l'utilisateur, dont `ReadPointer` pour la synchronisation entre ses terminaux et `StatusUpdate` de durabilité de ses pièces jointes | Le séparateur `#` active la restriction native de Centrifugo : seul l'utilisateur dont l'identifiant figure après `#` peut s'abonner |
 | `conversation:{conversation_id}` | `NewMessage`, `StatusUpdate` | Jeton de souscription signé, émis par `sync-api` après contrôle d'appartenance ; désabonnement forcé par l'API serveur lors du retrait d'un membre |
 
 ### DEC-09 — Centrifugo en réception seule, moteur Redis
 
-Décision : Centrifugo est la passerelle WebSocket (RFC 6455). La publication par les clients est désactivée sur tous les espaces de noms : les terminaux envoient exclusivement par `POST /v1/messages` (décision actée n° 2). `fanout-worker` publie par l'API serveur gRPC de Centrifugo. Le moteur Redis assure la diffusion entre nœuds Centrifugo et conserve un historique de 120 s et de 100 publications au plus par canal, aligné sur la borne `limit` ≤ 100 de `GET /v1/sync`. Cette décision sera formalisée par `adr/002-centrifugo-vs-custom-ws.md` (prompt 4).
+Décision : Centrifugo est la passerelle WebSocket (RFC 6455). La publication par les clients est désactivée sur tous les espaces de noms : les terminaux envoient exclusivement par `POST /v1/messages` (décision actée n° 2). `fanout-worker` publie par l'API serveur gRPC de Centrifugo ; `attachments-api` n'y publie que les événements de durabilité des pièces jointes, sur `personal:#{user_id}`. Le moteur Redis assure la diffusion entre nœuds Centrifugo et conserve un historique de 120 s et de 100 publications au plus par canal, aligné sur la borne `limit` ≤ 100 de `GET /v1/sync`. Cette décision sera formalisée par `adr/002-centrifugo-vs-custom-ws.md` (prompt 4).
 
 | Axe | Justification |
 | --- | --- |
@@ -387,67 +425,121 @@ Décision : Centrifugo est la passerelle WebSocket (RFC 6455). La publication pa
 | FinOps | 150 000 connexions réparties sur 6 nœuds (2 par AZ) représentent 25 000 connexions par nœud, et 37 500 après perte d'une AZ : la flotte reste réduite. L'historique occupe 5 000 msg/s × 120 s × 1 Ko = 600 Mo dans Redis. |
 | Complexité d'implémentation | Produit mature, protocole client et SDK JavaScript fournis ; la passerelle n'a pas à être développée ni maintenue. |
 
-### 6.3 Données à état
+### 6.3 Haute disponibilité des données
 
-| Composant | Déploiement | Garanties |
-| --- | --- | --- |
-| Kafka | Opérateur Strimzi, mode KRaft, 3 brokers au moins (un par AZ) sur un groupe de nœuds dédié, volumes EBS gp3 | Voir l'extrait ci-dessous |
-| PostgreSQL | Patroni en StatefulSet sur un groupe de nœuds dédié, 3 membres (un par AZ), DCS etcd dédié à 3 membres ; deux clusters : `pg-messages` (messages, pointeurs) et `pg-core` (conversations, terminaux, KeyPackages, Keycloak, SPIRE) | Réplication synchrone stricte, promotion < 10 s, archivage WAL vers S3 |
-| Redis | Amazon ElastiCache, moteur Redis OSS, mode cluster, Multi-AZ | Données non autoritatives (DEC-11) |
-| S3 | Compartiments par usage, blocage de l'accès public, SSE-KMS | Réplication inter-régions vers la région de reprise |
+La haute disponibilité de Kubernetes ne garantit rien pour les données. Un volume EBS est attaché à une AZ : un pod replanifié ne retrouve ses données que dans la même AZ, et un redémarrage ne remplace ni une réplication ni une élection. Chaque système à état porte donc ses propres mécanismes de réplication, d'élection et de protection contre le double primaire ; Kubernetes n'assure que le placement et le redémarrage des processus.
 
-Configuration Kafka imposée par la décision actée n° 3 :
+| Composant | Déploiement | Réplication | RPO intra-région | Élection et protection |
+| --- | --- | --- | --- | --- |
+| Kafka | Opérateur Strimzi, mode KRaft, 3 brokers et 3 contrôleurs (un de chaque par AZ) sur nœuds dédiés | Une réplique par AZ, `acks=all`, `min.insync.replicas=2` | 0 | Élection KRaft, élection non propre interdite |
+| PostgreSQL | Patroni en StatefulSet sur nœuds dédiés, 3 membres (un par AZ), DCS etcd dédié à 3 membres ; clusters `pg-messages` (messages, pointeurs) et `pg-core` (conversations, terminaux, pièces jointes, KeyPackages, Keycloak, SPIRE) | Synchrone stricte vers une autre AZ | 0 | Verrou etcd, chien de garde, réplication synchrone stricte (§6.3.2) |
+| Redis | Amazon ElastiCache, moteur Redis OSS, mode cluster, Multi-AZ | Asynchrone | Sans objet : aucune donnée de référence (DEC-11) | Bascule automatique ElastiCache |
+| S3 | Compartiments par usage, blocage de l'accès public, SSE-KMS | Stockage sur au moins 3 AZ par S3 ; réplication inter-régions | 0 | Sans objet |
+
+#### 6.3.1 Kafka
+
+| Sujet | Exigence |
+| --- | --- |
+| Volumes persistants | Un volume EBS gp3 par broker, classe de stockage à attachement différé (`WaitForFirstConsumer`), politique de récupération `Retain`, chiffrement KMS. Taille : 1 To par broker. Avec 3 brokers et un facteur de réplication de 3, chaque broker porte une réplique de chaque partition, soit 504 Go (H-12 / 3) ; le doublement couvre la croissance, les rééquilibrages et les dépassements de rétention, avec alerte à 70 % d'occupation. Débit d'écriture par broker : 5 Mo/s au nominal (5 000 msg/s × 1 Ko), 7,5 Mo/s à capacité installée (H-06), très en deçà de la ligne de base gp3 de 125 Mo/s et 3 000 IOPS. Contrôleurs KRaft sur volumes gp3 de faible taille. |
+| Réplication inter-AZ | `broker.rack` dérivé de l'étiquette de zone du nœud : chaque partition a une réplique dans chaque AZ. `acks=all` et `min.insync.replicas=2` imposent l'écriture dans 2 AZ avant acquittement ; `unclean.leader.election.enable=false` ; `replica.lag.time.max.ms=10000`, borne reprise par le filigrane de stabilité (DEC-16). Les consommateurs lisent le réplica de leur AZ pour limiter le trafic inter-AZ. |
+| Stratégie de rééquilibrage | Cruise Control piloté par Strimzi : propositions calculées en continu, exécution après approbation et hors heures de pointe ; objectifs prioritaires : respect des racks, capacité disque, équilibre des leaders. Débit de réplication plafonné à 50 Mo/s par broker pendant un rééquilibrage, ce qui laisse plus de la moitié de la ligne de base du volume au trafic courant. Redémarrages progressifs : un broker n'est redémarré que si aucune partition ne passe sous `min.insync.replicas` ; aucune maintenance n'est engagée lorsqu'une AZ est déjà dégradée. Le nombre de partitions est fixé à la création et n'est jamais augmenté (DEC-19). |
+| Supervision des ISR | `UnderMinIsrPartitionCount` > 0 : astreinte immédiate (écritures refusées sur ces partitions). `OfflinePartitionsCount` > 0 : astreinte immédiate. `ActiveControllerCount` différent de 1 : astreinte immédiate. `UnderReplicatedPartitions` > 0 pendant 5 min : astreinte. Taux anormal de contraction et d'expansion des ISR : ticket. Retard de MirrorMaker 2 > 500 ms : astreinte, au titre du RPO régional. |
+| Tests de perte de brokers | (1) Arrêt brutal d'un broker sous 5 000 msg/s : 0 message acquitté perdu (comptage de bout en bout par `client_msg_id`), erreurs producteur exclusivement réessayables, retour nominal < 10 s (S-04). (2) Perte de deux brokers : écritures refusées (`NotEnoughReplicas`), `POST /v1/messages` répond 503 avec `Retry-After`, messages conservés dans les files d'émission, 0 perte. (3) Isolement réseau d'un leader : aucun double leader, seules les écritures non validées sont tronquées. (4) Perte d'un volume : reconstruction de la réplique depuis les autres AZ sous plafond de réplication. (5) Perte d'une AZ : scénario S-07. Campagne à chaque version majeure de Kafka ou de l'opérateur, et chaque trimestre. |
+
+Configuration Kafka imposée par la décision actée n° 3 et par DEC-16 :
 
 ```properties
-# Producteur (messaging-api, sync-api)
+# Producteurs (messaging-api, sync-api)
 acks=all
 enable.idempotence=true
 linger.ms=2
 
-# Création des topics msg et read_pointers
+# Topics msg et read_pointers
 replication.factor=3
 min.insync.replicas=2
 unclean.leader.election.enable=false
+message.timestamp.type=CreateTime
+message.timestamp.before.max.ms=5000
+message.timestamp.after.max.ms=1000
 
-# Brokers : lecture depuis le réplica de la même AZ
+# Brokers
+replica.lag.time.max.ms=10000
 broker.rack=<identifiant de l'AZ>
 replica.selector.class=org.apache.kafka.common.replica.RackAwareReplicaSelector
 ```
 
-Budget de promotion PostgreSQL (décision actée n° 5) :
+#### 6.3.2 PostgreSQL
 
-| Étape | Budget |
+| Sujet | Exigence |
 | --- | --- |
-| Détection de la perte du primaire (expiration du verrou de leader dans etcd) | ≤ 6 s |
+| Stockage persistant | Deux volumes gp3 par membre : données d'une part, WAL d'autre part, pour isoler la latence d'écriture du WAL, qui conditionne la latence du commit synchrone. `pg-messages` : 5 To par membre pour 3,24 To utiles (H-10), soit 65 % d'occupation, alerte à 80 %, extension à chaud ; 12 000 IOPS et 500 Mo/s provisionnés. `pg-core` : 500 Go par membre. Politique `Retain`, chiffrement KMS. Archivage continu du WAL et sauvegardes de base vers S3 par pgBackRest (PITR, scénario S-10). |
+| Anti-affinité | Un membre par AZ (`topologySpreadConstraints` sur la zone avec `whenUnsatisfiable: DoNotSchedule`), anti-affinité obligatoire par nœud, groupe de nœuds dédié, `PodDisruptionBudget` limité à une indisponibilité. Un membre ne change jamais d'AZ, son volume y étant attaché : la perte d'une AZ retire ce membre jusqu'au retour de l'AZ ou jusqu'à sa reconstruction depuis un autre membre. |
+| Réplication synchrone | `synchronous_mode: true`, `synchronous_mode_strict: true`, `synchronous_node_count: 1`, `synchronous_commit: on` : toute transaction validée est écrite dans le WAL de deux AZ, d'où un RPO nul jusqu'à la perte d'une AZ. Seul un réplica synchrone peut être promu. Si les deux réplicas sont indisponibles, le primaire suspend les écritures plutôt que de dégrader le RPO ; l'envoi des messages n'est pas affecté (log-first) et `messaging-writer` reprend au retour d'un réplica. En région de reprise, un standby cluster Patroni asynchrone ; le RPO régional est porté par MirrorMaker 2 (DEC-02). |
+| Patroni et fencing | (1) Verrou de leader dans etcd à durée de vie : un primaire qui ne peut renouveler son verrou se rétrograde ; `failsafe_mode` ne le maintient pendant une indisponibilité d'etcd que s'il joint tous les membres par l'API REST Patroni. (2) Chien de garde Linux en mode `required` : si le processus Patroni se fige, le nœud est réinitialisé avant l'expiration du verrou, ce qui empêche un ancien primaire bloqué de reprendre des écritures ; l'accès au périphérique de chien de garde est une exception de privilège limitée au groupe de nœuds PostgreSQL et déclarée dans les règles Falco. (3) La réplication synchrone stricte sert de garde-fou : un ancien primaire isolé ne peut valider aucune transaction faute d'acquittement de son réplica synchrone, désormais promu, et ne peut donc pas diverger avec des données validées. (4) Le routeur ne dirige les connexions que vers le membre qui répond positivement sur `/primary` de l'API REST Patroni. (5) Un ancien primaire est réintégré par `pg_rewind`, jamais automatiquement si son historique a divergé sans contrôle. |
+| Tests de bascule | Voir le protocole ci-dessous. |
+
+Budget indicatif de promotion (décision actée n° 5), non validé :
+
+| Étape | Budget indicatif |
+| --- | --- |
+| Détection de la perte du primaire (expiration du verrou de leader) | ≤ 6 s |
 | Promotion du réplica synchrone | ≤ 2 s |
-| Réacheminement des connexions vers le nouveau primaire | ≤ 2 s |
+| Réacheminement des connexions et rétablissement des pools côté services | ≤ 2 s |
 | Total | < 10 s |
 
-Les temporisations par défaut de Patroni (verrou de 30 s) ne permettent pas cet objectif. Le réglage de `ttl`, `loop_wait` et `retry_timeout` doit être vérifié contre les bornes de validation de la version de Patroni retenue, puis mesuré par le test du scénario S-03 ; le mode `failsafe_mode` évite qu'une indisponibilité passagère d'etcd n'entraîne la rétrogradation du primaire. Si ces bornes interdisent une détection en 6 s, la décision actée n° 5 devra être réexaminée.
+L'élection d'un nouveau primaire et la disponibilité effective des connexions ne sont pas des événements strictement bornés : expiration du verrou, course entre réplicas, rejeu du WAL restant, mise à jour du routeur et rétablissement des pools de connexions s'additionnent avec une variabilité propre. Ce budget est un point de départ, pas un engagement. Les temporisations (`ttl`, `loop_wait`, `retry_timeout`) restent dans les bornes de validation de la version de Patroni retenue et dans les contraintes de Kubernetes ; elles ne sont jamais réduites au point d'exposer à une promotion intempestive ou à un double primaire.
 
-### DEC-10 — Kafka et PostgreSQL auto-hébergés sur des nœuds EKS dédiés
+Protocole de validation par chaos engineering (NFR-RES-08, PO-05) :
 
-Décision : Kafka (Strimzi, KRaft) et PostgreSQL (Patroni) sont exploités sur des groupes de nœuds EKS Graviton dédiés, isolés par taints et par politiques Cilium. Le DCS de Patroni est un cluster etcd propre, indépendant du plan de contrôle EKS.
+1. Scénarios : arrêt brutal du pod primaire ; perte du nœud ; isolement réseau de l'AZ du primaire ; perte d'un membre etcd, puis du quorum etcd ; latence disque injectée sur le primaire ; écart d'horloge ; gel du processus Patroni (validation du chien de garde).
+2. Démarche : partir des temporisations par défaut de Patroni et les réduire par paliers. À chaque palier, 100 exécutions par scénario sous 5 000 msg/s, avec mesure du délai jusqu'à la première écriture réussie de `messaging-writer`, de la perte éventuelle de transactions validées (comparaison des identifiants) et de l'absence de double primaire.
+3. Endurance : le palier candidat subit 72 h de gigue réseau et de latence etcd injectées (jusqu'à 500 ms) sans aucune promotion.
+4. Retenue : le palier retenu est le plus court qui satisfait tous les critères. S'il dépasse 10 s, la décision actée n° 5 est réexaminée, sans réduction de la sûreté.
+
+#### 6.3.3 Redis
+
+| Sujet | Exigence |
+| --- | --- |
+| Multi-AZ | ElastiCache en mode cluster, 2 shards, chacun composé d'un primaire et d'un réplica placés dans des AZ distinctes, bascule automatique Multi-AZ activée. Volume : 7,2 Go de clés d'idempotence, 600 Mo d'historique Centrifugo, cache et compteurs, soit environ 10 Go, répartis pour que chaque nœud reste sous 50 % d'occupation mémoire. |
+| Stratégie de réplication | Asynchrone, par construction de Redis : une écriture acquittée par le primaire peut être perdue lors d'une bascule. Ce n'est acceptable que parce qu'aucune donnée Redis n'est de référence (DEC-11). |
+| Politique de persistance | Aucune persistance disque : ni AOF ni instantanés automatiques. Restaurer un instantané réintroduirait des données obsolètes (nonces, compteurs, historique) sans bénéfice ; un cache vide après incident est l'état sûr. |
+| Comportement des clients | Client en mode cluster, rafraîchissement de la topologie sur redirection, délai de 20 ms par opération au-delà duquel l'usage concerné bascule dans son mode dégradé. |
+
+Comportement explicite en cas de bascule ou de perte :
+
+| Usage | Effet | Comportement |
+| --- | --- | --- |
+| Idempotence, voie rapide | Clés des dernières secondes perdues | `messaging-api` poursuit sans voie rapide ; un doublon éventuel est éliminé par `messaging-writer` et par la règle de convergence du client (DEC-18) |
+| Cache d'appartenance | Absent | Appel direct à `conversation-api` avec plafond de concurrence et disjoncteur ; refus 503 avec `Retry-After` en cas de saturation, jamais d'autorisation par défaut |
+| Limitation de débit globale | Compteurs remis à zéro | Repli sur les limites locales d'Envoy, abaissées pendant l'incident |
+| Nonces DPoP | Nonces inconnus | Réponse 401 avec un nouveau `DPoP-Nonce`, que le client rejoue une fois |
+| Moteur Centrifugo | Diffusion entre nœuds interrompue | `fanout-worker` réessaie sur une file bornée ; les terminaux sans reprise possible passent par `GET /v1/sync` |
+| Historique Centrifugo | Perdu | Reprise refusée au terminal, resynchronisation par `GET /v1/sync` |
+| Réveil du long-polling | Non concerné | `sync-api` est réveillé par la consommation du topic `msg`, indépendante de Redis |
+
+### DEC-10 — Haute disponibilité portée par les systèmes de données, non par Kubernetes
+
+Décision : Kafka (Strimzi, KRaft) et PostgreSQL (Patroni) sont exploités sur des groupes de nœuds EKS Graviton dédiés, mais leur haute disponibilité repose exclusivement sur leurs propres mécanismes : une réplique par AZ, élection, protection contre le double primaire. Kubernetes assure le placement et le redémarrage, jamais la continuité des données. Le DCS de Patroni est un cluster etcd propre, indépendant du plan de contrôle EKS.
 
 | Axe | Justification |
 | --- | --- |
-| Latence | Lecture depuis le réplica de la même AZ pour les consommateurs Kafka ; promotion PostgreSQL < 10 s, hors de portée des offres managées dont la bascule se compte en dizaines de secondes. |
-| Sécurité | Brokers et bases font confiance au bundle SPIFFE : l'authentification mutuelle par SVID s'applique aussi aux données, ce que les offres managées ne permettent qu'avec une autorité de certification AWS dédiée. |
-| FinOps | Instances Graviton et volumes gp3 sans surcoût de service managé ; la réplication synchrone stricte ne bloque pas les clients, puisque l'acquittement a lieu dans Kafka (log-first) et que `messaging-writer` absorbe une suspension temporaire des écritures. |
-| Complexité d'implémentation | Exploitation en propre de deux systèmes à état, compensée par des opérateurs éprouvés et par la séparation du DCS, qui évite qu'un incident du plan de contrôle EKS ne déclenche une bascule de base de données. Les procédures de mise à jour et de reprise sont exercées dès la phase 2. |
+| Latence | Lecture Kafka depuis le réplica local ; commit PostgreSQL synchrone vers une seule autre AZ, de l'ordre de la milliseconde ; objectif de promotion < 10 s, hors de portée des offres managées dont la bascule se compte en dizaines de secondes. |
+| Sécurité | Brokers et bases font confiance au bundle SPIFFE ; la protection contre le double primaire repose sur plusieurs mécanismes indépendants (verrou, chien de garde, réplication synchrone stricte, routage par rôle). |
+| FinOps | Instances Graviton et volumes gp3 dimensionnés à partir de H-10 et H-12, sans surcoût de service managé ; la réplication synchrone stricte ne bloque pas les clients, l'acquittement ayant lieu dans Kafka. |
+| Complexité d'implémentation | Deux systèmes à état exploités en propre, avec des opérateurs éprouvés et un DCS séparé pour qu'un incident du plan de contrôle EKS ne déclenche pas de bascule. Les campagnes de perte de brokers et de bascule PostgreSQL sont des conditions de mise en production, exécutées dès la phase 2. |
 
 Alternatives écartées : Amazon MSK (authentification mutuelle limitée à AWS Private CA, MirrorMaker 2 non piloté par le même opérateur) ; Amazon RDS ou Aurora (contraire à la décision actée n° 5, bascule plus lente que l'objectif).
 
-### DEC-11 — Redis managé et non autoritatif
+### DEC-11 — Redis managé, non autoritatif et sans persistance
 
-Décision : Redis est fourni par Amazon ElastiCache et ne porte que des données reconstructibles : cache d'appartenance, voie rapide de l'idempotence (24 h), compteurs de limitation de débit, nonces DPoP, moteur et historique Centrifugo. Aucune donnée n'y est la référence.
+Décision : Redis est fourni par Amazon ElastiCache, en Multi-AZ et sans persistance disque. Il ne porte que des données reconstructibles : cache d'appartenance, voie rapide de l'idempotence (24 h), compteurs de limitation de débit, nonces DPoP, moteur et historique Centrifugo. Le comportement de chaque usage en cas de bascule est spécifié au §6.3.3.
 
 | Axe | Justification |
 | --- | --- |
-| Latence | Accès sous la milliseconde depuis les services, nécessaire pour tenir les 5 ms de L4. |
-| Sécurité | La perte ou la purge de Redis n'entraîne ni perte de message ni contournement d'un contrôle : l'idempotence est garantie en dernier ressort par une contrainte d'unicité dans PostgreSQL, et l'autorisation revient à l'API de `conversation-api`. |
+| Latence | Accès sous la milliseconde depuis les services, nécessaire pour tenir les 5 ms du segment L4. |
+| Sécurité | La perte ou la purge de Redis n'entraîne ni perte de message ni contournement d'un contrôle : l'idempotence est garantie en dernier ressort par `messaging-writer` et par le client, l'autorisation revient à `conversation-api`. |
 | FinOps | Volume borné : 72 000 000 clés d'idempotence par jour (H-07) × 100 octets ≈ 7,2 Go, plus 600 Mo d'historique Centrifugo ; un service managé sur instances Graviton évite d'exploiter un troisième système à état. |
-| Complexité d'implémentation | Aucune exploitation de la haute disponibilité Redis ; le mode dégradé consiste à contourner le cache, ce qui se teste simplement. |
+| Complexité d'implémentation | Aucune exploitation de la haute disponibilité de Redis ; le mode dégradé de chaque usage consiste à contourner le cache, ce qui se teste simplement. |
 
 ### 6.4 Client offline-first
 
@@ -460,7 +552,7 @@ Décision : Redis est fourni par Amazon ElastiCache et ne porte que des données
 
 Coordination entre onglets : un seul onglet par profil de navigateur détient la connexion WebSocket, désigné par l'API Web Locks ; les autres onglets reçoivent les événements par `BroadcastChannel`. Le nombre de connexions reste ainsi égal au nombre de terminaux, base du dimensionnement à 150 000 connexions.
 
-File d'émission : chaque message rédigé reçoit un `client_msg_id` UUIDv7 et est inscrit dans IndexedDB avant toute tentative réseau. Le Sync Engine rejoue `POST /v1/messages` avec le même en-tête `Idempotency-Key` jusqu'à obtenir un `msg_id`, selon l'attente exponentielle du §4.3.
+File d'émission : chaque message rédigé reçoit un `client_msg_id` UUIDv7 et est inscrit dans IndexedDB avant toute tentative réseau. Le Sync Engine rejoue `POST /v1/messages` avec le même en-tête `Idempotency-Key` jusqu'à obtenir un `msg_id`, selon l'attente exponentielle du §4.3 ; l'entrée n'est purgée qu'une fois le message confirmé par une réponse de synchronisation stable ([03 — Données et flux](03-donnees-et-flux.md)).
 
 ### DEC-12 — Sync Engine en Web Worker et stockage local chiffré
 
@@ -471,7 +563,7 @@ Décision : toute la logique réseau, cryptographique et de synchronisation du c
 | Latence | Le déchiffrement MLS et les écritures IndexedDB ne bloquent pas le fil d'interface (NFR-PERF-06) ; le démarrage hors ligne lit directement le stockage local (NFR-PERF-07). |
 | Sécurité | Une clé non extractible ne peut être exfiltrée par un script injecté, et sa suppression rend les données illisibles. Le modèle de menace couvre la récupération des fichiers du profil après déconnexion, pas un terminal compromis en cours de session (risque résiduel du §3.2). |
 | FinOps | L'onglet leader divise le nombre de connexions par le nombre d'onglets ouverts ; la file locale lisse les rafales de reconnexion. |
-| Complexité d'implémentation | La frontière entre Worker et interface impose un protocole de messages interne, à spécifier dans `docs/03-donnees-et-flux.md` (à venir) ; les API Web Locks et `BroadcastChannel` sont disponibles sur les navigateurs de NFR-COMP-01. |
+| Complexité d'implémentation | La frontière entre Worker et interface impose un protocole de messages interne, spécifié dans [03 — Données et flux](03-donnees-et-flux.md) ; les API Web Locks et `BroadcastChannel` sont disponibles sur les navigateurs de NFR-COMP-01. |
 
 ## 7. P4 — Journalisation et watchdog
 
@@ -577,6 +669,11 @@ Tout flux absent de ce tableau est refusé par défaut (groupes de sécurité, p
 | F-28 | Passerelle WireGuard | Bastion, à travers Suricata | TCP 22 | Privé | Certificat SSH nominatif de courte durée | Rebond obligatoire |
 | F-29 | Bastion | API EKS, Grafana, console Keycloak, API REST Patroni, outils Kafka, API d'administration Centrifugo | TCP 443, 3000, 8443, 8008, 9093, 8000 | Privé | Identité nominative de l'opérateur, session enregistrée | Administration et supervision |
 | F-30 | Bastion | `admin-api` | TCP 8443 | Privé | Identité nominative de l'opérateur | Opérations de support |
+| F-31 | Terminal | CloudFront | TCP 443, UDP 443 | Public | TLS 1.3 ; ressources publiques | Ressources statiques du client web (DEC-15) |
+| F-32 | CloudFront | S3, compartiment des ressources statiques | TCP 443 | Public | Origin Access Control | Origine privée de la distribution |
+| F-33 | Notifications d'événements S3 | `attachments-api`, via une file d'attente | TCP 443 via point de terminaison VPC | Interne | IAM | Confirmation de téléversement et de réplication des pièces jointes |
+| F-34 | `messaging-api` | `attachments-api`, `mls-directory` | TCP 8443 | Interne | mTLS SPIFFE | Contrôle des pièces jointes référencées ; sérialisation des Commits MLS |
+| F-35 | `attachments-api` | Centrifugo | gRPC 10000 | Interne | mTLS SPIFFE | Événements de durabilité des pièces jointes sur `personal:#{user_id}` |
 
 ### 9.2 Flux explicitement interdits
 
@@ -588,7 +685,7 @@ Tout flux absent de ce tableau est refusé par défaut (groupes de sécurité, p
 | FX-04 | Services applicatifs vers Internet, hors F-17 et F-18 | Politiques Cilium par nom de domaine |
 | FX-05 | Bastion vers Internet | Groupe de sécurité sans règle sortante vers Internet ; blocage Suricata |
 | FX-06 | Toute charge de travail vers le Bastion ou la passerelle WireGuard | Groupes de sécurité et politiques Cilium |
-| FX-07 | Un service vers le schéma de données d'un autre contexte | Rôles PostgreSQL par contexte ; politiques Cilium par identité SPIFFE |
+| FX-07 | Un service vers le schéma de données d'un autre contexte, hors vue de synchronisation publiée par BC-03 (lecture seule par `sync-api`, DEC-22) | Rôles PostgreSQL par contexte ; politiques Cilium par identité SPIFFE |
 | FX-08 | Terminal vers une publication Centrifugo | Publication client désactivée sur tous les espaces de noms (DEC-09) |
 | FX-09 | Région de reprise vers la région primaire en écriture applicative | Interconnexion limitée aux flux de réplication F-19 et F-20 |
 
@@ -598,15 +695,108 @@ Tout flux absent de ce tableau est refusé par défaut (groupes de sécurité, p
 | --- | --- | --- |
 | DEC-01 | Un service déployable par responsabilité, données privées par contexte | [01 — Cadrage et NFR](01-cadrage-et-nfr.md) |
 | DEC-02 | Région primaire à Paris, région de reprise à Francfort en pilot light | [01 — Cadrage et NFR](01-cadrage-et-nfr.md) |
-| DEC-03 | Chaîne d'entrée Route 53, Global Accelerator, NLB, Cilium, Envoy, sans CDN | Ce document, §4 |
+| DEC-03 | Chaîne d'entrée Route 53, Global Accelerator, NLB, Cilium, Envoy, sans CDN sur le chemin d'API | Ce document, §4 |
 | DEC-04 | Terminaison TLS 1.3 et HTTP/3 dans Envoy, WebSocket sur TCP | Ce document, §4 |
 | DEC-05 | Délestage gradué piloté par le lag Kafka | Ce document, §4 |
 | DEC-06 | Autorisation en deux étages | Ce document, §5 |
 | DEC-07 | mTLS par proxy adjacent Envoy alimenté par SPIRE, TLS natif pour les protocoles de données | Ce document, §5 |
 | DEC-08 | WireGuard à clés éphémères et Bastion inspecté par Suricata | Ce document, §5 |
 | DEC-09 | Centrifugo en réception seule, moteur Redis | Ce document, §6 |
-| DEC-10 | Kafka et PostgreSQL auto-hébergés sur des nœuds EKS dédiés | Ce document, §6 |
-| DEC-11 | Redis managé et non autoritatif | Ce document, §6 |
+| DEC-10 | Haute disponibilité portée par les systèmes de données, non par Kubernetes | Ce document, §6 |
+| DEC-11 | Redis managé, non autoritatif et sans persistance | Ce document, §6 |
 | DEC-12 | Sync Engine en Web Worker et stockage local chiffré | Ce document, §6 |
 | DEC-13 | Réponse automatique par quarantaine réseau plutôt que par suppression du pod | Ce document, §7 |
 | DEC-14 | Journal d'audit WORM séparé des journaux opérationnels | Ce document, §7 |
+| DEC-15 | CloudFront pour les ressources statiques du client, et pour elles seules | Ce document, §4 |
+| DEC-16 | Filigrane de stabilité borné par l'horodatage Kafka | [03 — Données et flux](03-donnees-et-flux.md) |
+| DEC-17 | Partitionnement des messages par plage journalière de `msg_id` | [03 — Données et flux](03-donnees-et-flux.md) |
+| DEC-18 | Déduplication à trois niveaux et règle de convergence du client | [03 — Données et flux](03-donnees-et-flux.md) |
+| DEC-19 | 48 partitions par topic, fixées à la création | [03 — Données et flux](03-donnees-et-flux.md) |
+| DEC-20 | Hiérarchie de clés du stockage local | [03 — Données et flux](03-donnees-et-flux.md) |
+| DEC-21 | Durabilité couplée d'un message et de ses pièces jointes | [03 — Données et flux](03-donnees-et-flux.md) |
+| DEC-22 | Synchronisation servie par les réplicas à travers une vue publiée | [03 — Données et flux](03-donnees-et-flux.md) |
+
+## 11. Reprise régionale (pilot light)
+
+Ce paragraphe formalise DEC-02 : région primaire `eu-west-3` (Paris), région de reprise `eu-central-1` (Francfort).
+
+### 11.1 Objectifs et budget
+
+| Grandeur | Cible | Origine |
+| --- | --- | --- |
+| RTO régional | ≤ 30 min | §4 de [CLAUDE.md](../CLAUDE.md) |
+| RPO des données transactionnelles | ≤ 1 s | §4 de [CLAUDE.md](../CLAUDE.md) |
+| RPO des objets binaires | ≤ 15 min | §4 de [CLAUDE.md](../CLAUDE.md) |
+| Capacité après bascule | 5 000 msg/s et 150 000 connexions à l'issue du RTO | Objectifs du §4 appliqués à la région de reprise |
+
+| Phase | Budget | Contenu |
+| --- | --- | --- |
+| Détection et décision | ≤ 10 min | Alerte de perte régionale (sondes synthétiques externes et depuis Francfort), critères de déclaration, décision du responsable d'incident |
+| Isolement et promotion des données | ≤ 10 min | Arrêt de la réplication, promotion PostgreSQL, ouverture des topics à l'écriture, recalcul du filigrane de stabilité |
+| Montée en charge et bascule du trafic | ≤ 10 min | Extension des flottes, répartition du trafic Global Accelerator, vérification des SLI |
+
+### 11.2 Composants maintenus actifs
+
+| Composant | État permanent à Francfort | État après bascule |
+| --- | --- | --- |
+| Réseau | VPC sur 3 AZ, points de terminaison VPC, passerelles NAT | Inchangé |
+| EKS | Plan de contrôle et groupe de nœuds système : Cilium, SPIRE, KEDA, opérateurs Strimzi et Patroni, cert-manager, contrôleur GitOps | Groupes de nœuds edge, applicatifs et données étendus par Karpenter |
+| Kafka | 3 brokers recevant MirrorMaker 2, dimensionnés pour le débit nominal (5 Mo/s ne justifie pas une taille réduite) | Topics ouverts à l'écriture |
+| PostgreSQL | Standby cluster Patroni, 2 membres sur 2 AZ, etcd à 3 membres | Promotion, ajout d'un troisième membre, réplication synchrone stricte |
+| Redis | Cluster ElastiCache réduit | Extension en ligne ; dans l'intervalle, modes dégradés du §6.3.3 |
+| Services, Envoy, OPA, Centrifugo, Keycloak | Aucun réplica ; images présentes et manifestes synchronisés | Démarrés par la superposition GitOps de bascule |
+| S3 | Compartiments répliqués : pièces jointes, ressources statiques, bundles OPA et règles | Origines locales |
+| KMS | Clés multirégionales répliquées | Utilisées localement |
+| Global Accelerator | Groupe de points de terminaison configuré, répartition du trafic à 0 % | 100 % |
+| Accès d'exploitation | Passerelles WireGuard et Bastion actifs | Inchangé ; indispensable pour conduire la bascule |
+| P4 | Collecteur OpenTelemetry et Loki réduits, Falco sur les nœuds existants | Extension |
+| Journal d'audit | Compartiment Object Lock du compte de journalisation, répliqué | Inchangé |
+
+### 11.3 Capacité de montée en charge
+
+- Karpenter dispose de pools de nœuds multi-familles Graviton, pour ne pas dépendre de la disponibilité d'un seul type d'instance. Les nœuds sont créés par vagues : edge et Centrifugo d'abord, puis API, puis consommateurs.
+- Les images sont tirées du registre ECR local ; leur taille est surveillée pour que le démarrage d'un pod reste inférieur à 1 min sur un nœud neuf.
+- Pendant la montée en charge, le niveau de délestage N3 plafonne l'admission à la capacité disponible ; la reconnexion de 150 000 terminaux prend 30 s au plafond de 5 000 connexions/s (§4.3).
+- Risque résiduel : une pénurie de capacité EC2 Graviton dans la région de reprise, en cas de bascule simultanée d'autres clients AWS. Une réservation de capacité pour la part critique (edge, Centrifugo) est à arbitrer au prompt 4 (PO-07).
+
+### 11.4 Disponibilité des images et artefacts
+
+- Réplication inter-régions de tous les dépôts ECR. La chaîne de déploiement vérifie, avant toute mise en production à Paris, la présence du même condensé d'image dans le registre de Francfort ; l'absence est bloquante (NFR-RES-10).
+- Manifestes versionnés dans le dépôt Git et publiés en artefacts OCI répliqués ; le contrôleur GitOps de Francfort est synchronisé en permanence sur la superposition de reprise.
+- Signature des images vérifiée dans les deux régions par la même politique d'admission, avec des clés de vérification répliquées.
+- Aucune dépendance à un registre public à l'exécution : le cache d'images amont est lui-même répliqué.
+- Bundles OPA, règles CRS, Falco et Suricata publiés dans des compartiments S3 répliqués.
+
+### 11.5 Réplication des secrets et configurations
+
+- AWS Secrets Manager : réplication multirégionale des secrets, rotation pilotée depuis Paris, promotion des répliques en secrets autonomes lors de la bascule.
+- KMS : clés multirégionales partageant le même matériel, ce qui rend déchiffrables à Francfort les données chiffrées à Paris.
+- SPIRE : domaine de confiance propre à Francfort, fédéré avec celui de Paris par échange des bundles, ce qui authentifie les flux de réplication F-19 et F-20.
+- Certificats publics émis à l'avance dans chaque région par cert-manager (validation DNS-01) : aucun renouvellement n'est nécessaire au moment de la bascule.
+- Keycloak : royaumes décrits par le code, base répliquée avec `pg-core`, clés de signature des jetons dans des clés KMS multirégionales, de sorte que les jetons en cours restent valides.
+- Configuration de plateforme : dépôt Git unique avec superpositions par région ; aucune modification manuelle en reprise (NFR-MAINT-03).
+
+### 11.6 Procédure de bascule du routage
+
+1. Déclaration de l'incident régional, ouverture de la cellule de crise, horodatage T0.
+2. Isolement de Paris : répartition du trafic Global Accelerator à 0 % pour Paris ; arrêt de MirrorMaker 2 et des réplications entrantes à Francfort, afin qu'un retour partiel de Paris ne crée pas deux régions actives ; révocation des rôles d'écriture des services de Paris s'ils sont encore joignables.
+3. Kafka : les topics `msg` et `read_pointers` sont répliqués avec une politique de réplication à l'identique, qui conserve leurs noms. La borne d'horodatage (`message.timestamp.before.max.ms`), désactivée pendant la réplication puisque MirrorMaker 2 conserve les horodatages d'origine, est réactivée. Les positions des groupes de consommateurs sont traduites par les points de contrôle de MirrorMaker 2.
+4. PostgreSQL : promotion du standby cluster, ajout d'un troisième membre, activation de la réplication synchrone stricte.
+5. `messaging-writer` reprend le topic `msg` depuis les positions traduites et comble l'écart avec la base promue ; l'écriture est idempotente. Le filigrane de stabilité est recalculé (DEC-16).
+6. Application de la superposition GitOps de bascule : démarrage et extension des flottes.
+7. Répartition du trafic Global Accelerator à 100 % vers Francfort. Les adresses anycast et les enregistrements DNS de l'API ne changent pas ; le TTL de 300 s ne concerne que l'activation éventuelle du chemin de repli PO-06. Les ressources statiques basculent par le groupe d'origines CloudFront (DEC-15).
+8. Vérification de SLI-01, SLI-02, de la latence, du lag et des reconnexions ; levée progressive du délestage.
+9. Pièces jointes non répliquées : marquées perdues, puis réémises par les terminaux émetteurs à partir de leur copie chiffrée (DEC-21).
+
+Le retour vers Paris est une opération planifiée, engagée après resynchronisation inverse complète, jamais à chaud.
+
+### 11.7 Tests périodiques de reprise
+
+| Test | Fréquence | Critère de réussite |
+| --- | --- | --- |
+| Contrôles automatiques de préparation (NFR-RES-10) | Quotidien, revue mensuelle | Tous les indicateurs au vert |
+| Restauration cloisonnée : promotion d'une copie des données de Francfort dans un environnement isolé, sans interrompre la réplication | Trimestriel | RPO mesuré ≤ 1 s pour les données transactionnelles ; cohérence du filigrane et des pointeurs |
+| Bascule complète en préproduction, selon la procédure du §11.6 | Trimestriel | RTO mesuré ≤ 30 min |
+| Bascule réelle de production en heure creuse, suivie d'un retour planifié | Annuel | RTO ≤ 30 min, RPO ≤ 1 s, SLO respecté hors fenêtre de bascule |
+
+Chaque exercice donne lieu à un compte rendu et à la mise à jour de la procédure.

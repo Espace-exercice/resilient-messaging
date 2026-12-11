@@ -2,9 +2,9 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Livré (prompt 1) |
+| Statut | Livré (prompt 1), révisé (prompt 2 : arbitrages de résilience) |
 | Référentiel | [CLAUDE.md](../CLAUDE.md) |
-| Documents liés | [README.md](../README.md), [02 — Architectures couplées](02-architectures-couplees.md) |
+| Documents liés | [README.md](../README.md), [02 — Architectures couplées](02-architectures-couplees.md), [03 — Données et flux](03-donnees-et-flux.md) |
 | Identifiants introduits | `H-xx`, `BC-xx`, `NFR-xxx-xx`, `SLI-xx`, `SLO-xx`, `S-xx`, `PO-xx`, `DEC-01` et `DEC-02` |
 
 Ce document fixe ce que la plateforme doit faire et avec quelles garanties. Il ne décrit pas comment les composants sont assemblés : ce point relève de [02 — Architectures couplées](02-architectures-couplees.md). Toute valeur chiffrée provient du §4 de [CLAUDE.md](../CLAUDE.md) ou en est dérivée ; dans ce second cas, le calcul figure à côté de la valeur.
@@ -42,7 +42,7 @@ Ce document fixe ce que la plateforme doit faire et avec quelles garanties. Il n
 
 ## 2. Hypothèses de dimensionnement
 
-Les hypothèses `H-xx` sont des paramètres de conception. Elles sont soit reprises du §4 de [CLAUDE.md](../CLAUDE.md) (« Référence »), soit posées et justifiées ici (« Hypothèse »), soit calculées (« Dérivée »). Une hypothèse invalidée en phase de mesure entraîne la révision des valeurs qui en dépendent.
+Les hypothèses `H-xx` sont des paramètres de dimensionnement, et non des exigences métier : elles fixent la capacité à installer et les seuils dérivés, sans engager le produit sur un usage. Elles sont soit reprises du §4 de [CLAUDE.md](../CLAUDE.md) (« Référence »), soit posées et justifiées ici (« Hypothèse »), soit calculées (« Dérivée »). Seules les valeurs « Référence » ont valeur d'objectif. Une hypothèse démentie par la mesure est révisée et les valeurs qui en dépendent sont recalculées ; les exigences dont le seuil provient de [CLAUDE.md](../CLAUDE.md) restent inchangées.
 
 | ID | Paramètre | Valeur | Nature | Calcul ou justification |
 | --- | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ Les hypothèses `H-xx` sont des paramètres de conception. Elles sont soit repri
 | H-06 | Capacité installée | 7 500 msg/s | Dérivée | Le débit nominal doit être tenu après perte d'une AZ : 5 000 / 2 AZ = 2 500 msg/s par AZ, × 3 AZ = 7 500 msg/s |
 | H-07 | Volume quotidien | 72 000 000 messages | Dérivée | Équivalent de 4 h au débit nominal : 5 000 × 14 400 s. Moyenne journalière 833 msg/s, rapport pic/moyenne de 6, soit 144 messages envoyés par DAU et par jour |
 | H-08 | Taille moyenne d'un message stocké | 1 Ko | Hypothèse | Contenu MLS chiffré, métadonnées et entrées d'index |
-| H-09 | Rétention serveur des messages | 30 jours | Hypothèse | Le serveur conserve le chiffré le temps d'atteindre les terminaux hors ligne ; l'historique de long terme réside sur les terminaux (voir PO-01) |
+| H-09 | Rétention serveur des messages | 30 jours | Hypothèse | Le serveur conserve le chiffré le temps d'atteindre les terminaux hors ligne ; l'historique de long terme réside sur les terminaux (paramètre arbitré, PO-01) |
 | H-10 | Volume PostgreSQL utile | 3,24 To par nœud | Dérivée | 72 000 000 × 1 Ko = 72 Go/jour ; × 30 jours = 2,16 To ; × 1,5 pour les index = 3,24 To |
 | H-11 | Rétention Kafka | 7 jours | Hypothèse | Couvre le rejeu vers PostgreSQL et la reconstruction en région de reprise |
 | H-12 | Volume Kafka répliqué | 1,51 To | Dérivée | 72 Go/jour × 7 jours = 504 Go ; × facteur de réplication 3 |
@@ -134,8 +134,8 @@ flowchart LR
 
 Points structurants de la carte :
 
-- BC-02 et BC-05 sont en partenariat : l'ajout d'un membre exige à la fois une décision d'appartenance (BC-02) et un Commit MLS consommant un KeyPackage (BC-05). L'ordre de ces deux opérations est fixé dans `docs/03-donnees-et-flux.md` (à venir).
-- Le seul langage publié entre contextes cœur est celui des événements `NewMessage`, `DeliveryAck`, `ReadPointer` et `StatusUpdate`, formalisé par le contrat AsyncAPI (prompt 3). Aucun contexte ne lit la base d'un autre.
+- BC-02 et BC-05 sont en partenariat : l'ajout d'un membre exige à la fois une décision d'appartenance (BC-02) et un Commit MLS consommant un KeyPackage (BC-05). L'ordre de ces deux opérations est fixé dans [03 — Données et flux](03-donnees-et-flux.md).
+- Le seul langage publié entre contextes cœur est celui des événements `NewMessage`, `DeliveryAck`, `ReadPointer` et `StatusUpdate`, formalisé par le contrat AsyncAPI (prompt 3). Aucun contexte ne lit la base d'un autre, à une exception près : BC-03 publie pour `sync-api` une vue en lecture seule, versionnée comme un contrat (DEC-22 dans [03 — Données et flux](03-donnees-et-flux.md)).
 - BC-03 et BC-04 consultent l'appartenance via l'API interne de BC-02, avec un cache Redis invalidé explicitement par BC-02 à chaque changement de membres.
 
 ### DEC-01 — Un service déployable par responsabilité, données privées par contexte
@@ -209,12 +209,15 @@ La somme des p99 par segment majore le p99 de la somme : le budget est donc cons
 | ID | Exigence | Seuil | Vérification |
 | --- | --- | --- | --- |
 | NFR-RES-01 | RPO et RTO par scénario de panne | Valeurs du tableau du §6 | Exercices de reprise trimestriels, un scénario au moins par exercice |
-| NFR-RES-02 | Idempotence de l'envoi | Une même `Idempotency-Key` rejouée par un même terminal renvoie le même `msg_id` pendant toute la rétention serveur (30 jours, H-09) ; 0 doublon visible | Tests de propriétés avec rejeu, coupure réseau et perte de Redis |
+| NFR-RES-02 | Idempotence de l'envoi | Une même `Idempotency-Key` rejouée par un même terminal renvoie le même `msg_id` pendant 24 h au moins ; au-delà, et jusqu'à la fin de la rétention serveur (H-09), la synchronisation préalable au rejeu de la file d'émission garantit l'absence de doublon ; 0 doublon visible, y compris après perte de Redis (DEC-18) | Tests de propriétés avec rejeu, coupure réseau et perte de Redis |
 | NFR-RES-03 | Ordre et complétude de la synchronisation | Tous les terminaux observent les messages d'une conversation dans l'ordre des `msg_id` ; aucun message n'apparaît sous le curseur de synchronisation d'un terminal | Tests de propriétés sous injection de fautes (latence, partition, redémarrage de producteurs) |
-| NFR-RES-04 | Mode dégradé explicite pour Redis, Centrifugo, Kafka, PostgreSQL et Bastion / VPN | 100 % des dépendances critiques couvertes par la matrice FMEA de `docs/03-donnees-et-flux.md` (à venir) | Journées de chaos trimestrielles |
+| NFR-RES-04 | Mode dégradé explicite pour Redis, Centrifugo, Kafka, PostgreSQL et Bastion / VPN | 100 % des dépendances critiques couvertes par la matrice FMEA de [03 — Données et flux](03-donnees-et-flux.md) | Journées de chaos trimestrielles |
 | NFR-RES-05 | Absorption d'une tempête de reconnexions | 150 000 reconnexions absorbées en 30 s au plus, à 5 000 nouvelles connexions/s au plus ; 50 000 en 10 s au plus après perte d'une AZ | Test de reconnexion massive ; métriques Envoy et Centrifugo |
 | NFR-RES-06 | Délestage progressif | Niveaux N1, N2 et N3 déclenchés à 10 000, 50 000 et 200 000 messages de lag Kafka, soit 2 s, 10 s et 40 s de production nominale | Test d'injection de lag ; contrôle des actions décrites dans [02](02-architectures-couplees.md) |
 | NFR-RES-07 | Repli automatique en long-polling | Bascule en 10 s au plus après échec de la connexion WebSocket (2 tentatives de 5 s) | Test client avec WebSocket bloqué par un proxy |
+| NFR-RES-08 | Promotion du primaire PostgreSQL | < 10 s entre la perte du primaire et la première écriture réussie de `messaging-writer`, avec 0 transaction validée perdue, 0 double primaire et 0 promotion intempestive. L'objectif est maintenu ; le budget par étape n'est pas validé tant que les tests ne l'ont pas confirmé | Campagne de chaos engineering de [02](02-architectures-couplees.md), §6.3.2 : 100 exécutions par scénario et par palier de réglage, la 99e valeur ordonnée sous 10 s ; essai d'endurance de 72 h sous gigue réseau injectée, sans aucune promotion |
+| NFR-RES-09 | Durabilité couplée d'un message et de ses pièces jointes | 0 message acquitté qui référence un objet absent ou incomplet dans S3 ; 0 message réputé durable au niveau régional avant la réplication de ses pièces jointes | Tests d'API sur références invalides ; contrôle quotidien de cohérence entre messages et objets |
+| NFR-RES-10 | Préparation de la reprise régionale | Contrôles automatiques au vert : retard de MirrorMaker 2 < 500 ms, retard du réplica PostgreSQL inter-régions < 1 s, 100 % des images déployées présentes dans le registre de la région de reprise, secrets et configurations répliqués | Contrôles quotidiens, revue mensuelle ; exercices de [02](02-architectures-couplees.md), §11.7 |
 
 ### 4.6 Sécurité
 
@@ -231,13 +234,14 @@ La somme des p99 par segment majore le p99 de la somme : le budget est donc cons
 | NFR-SEC-09 | Conformité applicative | OWASP ASVS 5.0 niveau 2, niveau 3 pour l'authentification, la gestion de session et la cryptographie ; couverture de l'OWASP API Security Top 10 (2023) | Audit avant mise en production ; tests dynamiques dans la chaîne d'intégration |
 | NFR-SEC-10 | Pièces jointes | ≤ 100 Mio par fichier ; URL pré-signées valides 300 s ; purge des objets orphelins après 24 h | Tests d'API ; contrôle quotidien des objets non référencés |
 | NFR-SEC-11 | Limitation de débit | Toute réponse d'API porte `RateLimit-Limit`, `RateLimit-Remaining` et `RateLimit-Reset` ; tout refus 429 porte `Retry-After` | Tests de contrat sur le schéma OpenAPI |
+| NFR-SEC-12 | Maintien en condition du WAF embarqué | Règles OWASP CRS alignées sur la dernière version publiée sous 30 jours ; règle d'urgence (patch virtuel) en production sous 24 h après la publication d'une vulnérabilité critique exploitée ; 100 % des blocages journalisés avec l'identifiant de règle | Revue mensuelle des versions ; exercice semestriel de patch virtuel ; contrôle des journaux WAF |
 
 ### 4.7 Protection des données personnelles
 
 | ID | Exigence | Seuil | Vérification |
 | --- | --- | --- | --- |
 | NFR-PRIV-01 | Localisation des données | 100 % des données, sauvegardes et journaux dans des régions AWS de l'Union européenne | Politique de contrôle de service AWS Organizations refusant les autres régions ; règles AWS Config |
-| NFR-PRIV-02 | Minimisation | Métadonnées de message conservées 30 jours (H-09) ; journaux applicatifs sans contenu ni jeton | Revue des schémas de journaux ; analyse automatique par motifs |
+| NFR-PRIV-02 | Minimisation | Métadonnées de message purgées au-delà de la durée paramétrée par H-09 ; journaux applicatifs sans contenu ni jeton | Revue des schémas de journaux ; analyse automatique par motifs |
 | NFR-PRIV-03 | Effacement d'un compte | Suppression des données serveur sous 30 jours, dans la limite des obligations légales de conservation des journaux | Test de bout en bout de la procédure ; registre des traitements |
 
 ### 4.8 Observabilité
@@ -295,30 +299,30 @@ Chaque alerte de combustion est confirmée par une fenêtre courte (5 min pour l
 
 ## 6. RPO et RTO par scénario de panne
 
-Le RPO porte sur les messages acquittés, les pointeurs et les métadonnées. Le RTO est mesuré jusqu'au retour des SLI-01 et SLI-02 au-dessus de l'objectif.
+Conformément au §4 de [CLAUDE.md](../CLAUDE.md), le RPO est distingué par nature de donnée : les données transactionnelles (messages acquittés, pointeurs, métadonnées) d'une part, les objets binaires (pièces jointes) d'autre part. Un message qui référence une pièce jointe n'est jamais réputé plus durable qu'elle (NFR-RES-09). Le RTO est mesuré jusqu'au retour des SLI-01 et SLI-02 au-dessus de l'objectif.
 
 | ID | Scénario | RPO | RTO | Mécanisme et calcul |
 | --- | --- | --- | --- | --- |
 | S-01 | Perte d'un pod applicatif | 0 | < 10 s | Sondes de disponibilité (3 échecs à 2 s) et détection de valeurs aberrantes par Envoy ; le terminal rejoue avec la même `Idempotency-Key` |
 | S-02 | Perte d'un nœud | 0 | < 10 s en HTTP ; ≤ 30 s en WebSocket | Éjection par Envoy en quelques secondes ; reconnexion des terminaux dans la fenêtre de 30 s (NFR-RES-05) |
-| S-03 | Perte du primaire PostgreSQL | 0 | < 10 s | Réplication synchrone stricte, promotion Patroni ; l'envoi n'est pas interrompu grâce à l'écriture log-first (NFR-DISP-03) |
+| S-03 | Perte du primaire PostgreSQL | 0 | < 10 s (objectif maintenu, budget non validé : NFR-RES-08) | Réplication synchrone stricte, promotion Patroni ; l'envoi n'est pas interrompu grâce à l'écriture log-first (NFR-DISP-03). L'absence de double primaire prime sur le délai : si Patroni ne permet pas de tenir l'objectif sans réduire cette sûreté, la décision actée n° 5 est réexaminée |
 | S-04 | Perte d'un broker Kafka | 0 | < 10 s | `acks=all`, facteur de réplication 3, `min.insync.replicas=2` ; élection de leader KRaft et rejeu par le producteur idempotent. Objectif aligné sur celui de PostgreSQL |
 | S-05 | Perte du primaire Redis | Sans objet | 0 en mode dégradé ; ≤ 60 s en nominal | Redis ne porte aucune donnée de référence : l'idempotence est garantie en dernier ressort par PostgreSQL, Centrifugo bascule les terminaux sur `GET /v1/sync` |
 | S-06 | Indisponibilité totale de Centrifugo | 0 | ≤ 10 s | Repli en long-polling (NFR-RES-07) ; aucun message n'est détenu par Centrifugo |
 | S-07 | Perte d'une AZ | 0 | ≤ 60 s | Détection ≤ 20 s (2 contrôles de santé à 10 s) ; promotions PostgreSQL et Kafka < 10 s, en parallèle ; reconnexion de 50 000 terminaux en 10 s à 5 000 connexions/s ; total ≤ 40 s, marge 20 s |
-| S-08 | Perte de la région primaire | ≤ 1 s | ≤ 30 min | Voir DEC-02 : décision et déclenchement ≤ 10 min, promotion des données ≤ 10 min, montée en charge et bascule du trafic ≤ 10 min. Exception sur les pièces jointes : voir PO-02 |
+| S-08 | Perte de la région primaire | ≤ 1 s (données transactionnelles) ; ≤ 15 min (pièces jointes) | ≤ 30 min | Voir DEC-02 et la procédure de [02](02-architectures-couplees.md), §11 : décision ≤ 10 min, promotion des données ≤ 10 min, montée en charge et bascule du trafic ≤ 10 min. Les pièces jointes non encore répliquées sont réémises depuis la copie conservée par le terminal émetteur (DEC-21) |
 | S-09 | Perte du VPN ou du Bastion | Sans objet | ≤ 15 min | Aucun effet sur le plan Public ; reconstruction depuis une image durcie par groupe d'autoscaling, en moins de 5 min, puis contrôles d'intégrité ; procédure de bris de glace documentée |
 | S-10 | Corruption logique ou erreur humaine | ≤ 60 s | ≤ 4 h | Restauration PITR par archivage WAL (`archive_timeout` de 60 s) ; 3,24 To (H-10) à 500 Mo/s = 1 h 48 min, puis rejeu WAL et Kafka (7 jours, H-11) ; total ≤ 4 h |
 
 ### DEC-02 — Région primaire à Paris, région de reprise à Francfort en pilot light
 
-Décision : la région primaire est `eu-west-3` (Paris), sur 3 AZ. La région de reprise est `eu-central-1` (Francfort), en pilot light : réplication continue des données, calcul minimal. La réplication combine MirrorMaker 2 pour les topics `msg` et `read_pointers` (retard surveillé, alerte à 500 ms), un réplica PostgreSQL asynchrone inter-régions et la réplication S3 inter-régions. Les deux régions sont derrière les mêmes adresses anycast AWS Global Accelerator ; la bascule est une décision humaine qui modifie la répartition du trafic, sans changement DNS. Après promotion, `messaging-writer` rejoue le topic `msg` répliqué depuis la dernière position persistée ; l'écriture est idempotente sur le `msg_id`.
+Décision : la région primaire est `eu-west-3` (Paris), sur 3 AZ. La région de reprise est `eu-central-1` (Francfort), en pilot light : réplication continue des données, calcul minimal. La réplication combine MirrorMaker 2 pour les topics `msg` et `read_pointers` (retard surveillé, alerte à 500 ms), un standby cluster PostgreSQL asynchrone inter-régions et la réplication S3 inter-régions. Les deux régions sont derrière les mêmes adresses anycast AWS Global Accelerator ; la bascule est une décision humaine qui modifie la répartition du trafic, sans changement DNS. Après promotion, `messaging-writer` rejoue le topic `msg` répliqué depuis la dernière position persistée ; l'écriture est idempotente sur le `msg_id`. La formalisation opérationnelle (RTO, composants maintenus actifs, montée en charge, artefacts, secrets, procédure de bascule, tests) figure au §11 de [02 — Architectures couplées](02-architectures-couplees.md).
 
 | Axe | Justification |
 | --- | --- |
 | Latence | Aucune écriture synchrone inter-régions sur le chemin critique : le budget de 25 ms de L5 reste intra-régional. Paris et Francfort sont distants d'environ 10 ms, ce qui permet un retard de réplication très inférieur à la seconde. |
 | Sécurité | Les deux régions sont dans l'Union européenne (NFR-PRIV-01). La bascule manuelle évite un double primaire en cas de partition entre régions. |
-| FinOps | Le pilot light limite le coût permanent au stockage répliqué, à un cluster Kafka réduit et à un réplica PostgreSQL, sans dupliquer la flotte applicative. Le chiffrage figure dans `docs/04-securite-mitre-finops.md` (à venir). |
+| FinOps | Le pilot light limite le coût permanent au stockage répliqué, à 3 brokers Kafka, à un standby cluster PostgreSQL de 2 membres et à un plan de contrôle EKS minimal, sans dupliquer la flotte applicative. Le chiffrage figure dans `docs/04-securite-mitre-finops.md` (à venir). |
 | Complexité d'implémentation | Le RPO ≤ 1 s repose sur une seule grandeur surveillée, le retard de MirrorMaker 2. La procédure de reprise est scriptée et exercée chaque trimestre. Un actif-actif multi-région imposerait un ordonnancement global des Commits MLS et des `msg_id`, hors de portée de la cible de 12 semaines. |
 
 Alternatives écartées : actif-actif multi-région (ordonnancement global, coût doublé) ; sauvegarde et restauration seules (RPO ≤ 1 s inatteignable) ; warm standby à pleine capacité (coût permanent sans bénéfice sur le RTO de 30 min).
@@ -387,11 +391,14 @@ La matrice retient les mesures sur lesquelles l'architecture a une incidence dir
 | Optimisation des coûts | Modèle de consommation, mesure de l'efficacité, attribution des dépenses | KEDA, pilot light, étiquetage par contexte, Graviton | NFR-COST-01 | Modèle FinOps à produire (prompt 4) |
 | Durabilité | Maximisation de l'utilisation, matériel efficient | Graviton, autoscaling, rétentions bornées (H-09, H-11) | NFR-SCAL-03 | Indicateurs carbone non suivis à ce stade |
 
-## 8. Points ouverts
+## 8. Points ouverts et arbitrages
 
-| ID | Sujet | Proposition | Arbitrage attendu |
+| ID | Sujet | Statut | Décision ou proposition |
 | --- | --- | --- | --- |
-| PO-01 | Rétention serveur de 30 jours (H-09) | Conserver 30 jours, l'historique de long terme restant sur les terminaux | Produit et DPO |
-| PO-02 | RPO des pièces jointes en cas de perte de région | La réplication S3 avec Replication Time Control garantit 99,99 % des objets en 15 min, au-delà du RPO de 1 s fixé au §4 de [CLAUDE.md](../CLAUDE.md). Le terminal émetteur conserve le chiffré jusqu'à confirmation de réplication, ou le périmètre du RPO exclut explicitement les pièces jointes | Architecture et produit ; évolution éventuelle de [CLAUDE.md](../CLAUDE.md) |
-| PO-03 | Qualification SecNumCloud | Non visée : l'hébergement AWS est acté. Le chiffrement de bout en bout et la maîtrise des clés par KMS limitent l'exposition aux législations extraterritoriales | RSSI et direction juridique |
-| PO-04 | Durée de conservation du journal d'audit | 365 jours en mode conformité, à confirmer au regard des obligations de conservation des données de connexion | DPO et direction juridique |
+| PO-01 | Rétention serveur de 30 jours (H-09) | Arbitré (prompt 2) | Conservée comme paramètre de dimensionnement, révisable sans modifier les exigences de référence. |
+| PO-02 | RPO des pièces jointes en cas de perte de région | Arbitré (prompt 2) | Le §4 de [CLAUDE.md](../CLAUDE.md) distingue le RPO des données transactionnelles (≤ 1 s) de celui des objets binaires (≤ 15 min). Un message n'est jamais réputé plus durable que ses pièces jointes (NFR-RES-09, DEC-21). |
+| PO-03 | Qualification SecNumCloud | Ouvert | Non visée : l'hébergement AWS est acté. Le chiffrement de bout en bout et la maîtrise des clés par KMS limitent l'exposition aux législations extraterritoriales. Arbitrage attendu du RSSI et de la direction juridique. |
+| PO-04 | Durée de conservation du journal d'audit | Arbitré (prompt 2) | 365 jours, conservés comme paramètre de dimensionnement ; la conformité aux obligations de conservation des données de connexion reste à confirmer par le DPO. |
+| PO-05 | Validation de la promotion PostgreSQL en moins de 10 s | Ouvert jusqu'à la campagne de chaos engineering | Objectif maintenu, budget non validé (NFR-RES-08). Si aucun réglage compatible avec la sûreté ne tient l'objectif, la décision actée n° 5 est réexaminée. |
+| PO-06 | Protection contre les attaques volumétriques applicatives | Ouvert, arbitrage au prompt 4 | Le WAF embarqué ne remplace ni la protection DDoS réseau ni une infrastructure de distribution. Options à chiffrer dans `docs/04-securite-mitre-finops.md` : AWS Shield Advanced sur les adresses Global Accelerator ; chemin de repli pré-provisionné CloudFront et AWS WAF, activable par DNS. |
+| PO-07 | Garantie de capacité EC2 en région de reprise | Ouvert, arbitrage au prompt 4 | Réservations de capacité à la demande pour la part critique (edge, Centrifugo) ou acceptation du risque, selon le chiffrage FinOps. |

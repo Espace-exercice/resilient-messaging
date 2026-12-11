@@ -4,7 +4,7 @@ Ce dépôt contient la spécification d'architecture d'une plateforme de message
 
 | Attribut | Valeur |
 | --- | --- |
-| Avancement | Prompt 1 livré : cadrage, exigences non fonctionnelles, architectures couplées |
+| Avancement | Prompts 1 et 2 livrés : cadrage, exigences non fonctionnelles, architectures couplées, arbitrages de résilience, modèle de données et cinématiques critiques |
 | Référentiel | [CLAUDE.md](CLAUDE.md), qui prévaut sur tout autre document en cas de divergence |
 | Langue | Français ; termes techniques consacrés en anglais |
 
@@ -32,7 +32,7 @@ Trois partis pris structurent la réponse :
 | Prompt | Livrables | Objet |
 | --- | --- | --- |
 | 1 | `README.md`, `docs/01-cadrage-et-nfr.md`, `docs/02-architectures-couplees.md` | Vision, cadrage, exigences, architecture d'ensemble |
-| 2 | `docs/03-donnees-et-flux.md` | Modèle de données, partitionnement, Sync Engine, séquences critiques, FMEA |
+| 2 | `docs/03-donnees-et-flux.md` ; révision de `CLAUDE.md`, `docs/01` et `docs/02` | Arbitrages de résilience, modèle de données, partitionnement, Sync Engine, séquences critiques, FMEA |
 | 3 | `api/openapi.yaml`, `api/asyncapi.yaml` | Contrats REST et événementiels |
 | 4 | `docs/04-securite-mitre-finops.md`, `adr/001` à `adr/003` | Défense en profondeur, couverture MITRE ATT&CK, modèle FinOps, décisions formalisées |
 | 5 | `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases |
@@ -73,7 +73,7 @@ flowchart LR
 
 | Plan | Responsabilité | Composants |
 | --- | --- | --- |
-| P1 | Distribution et load balancing edge | Route 53 (Anycast DNS), Global Accelerator, NLB, Cilium L4 (eBPF, Maglev), Envoy L7 (TLS 1.3, HTTP/3, WAF Coraza, limitation de débit, protections contre l'effet de troupeau) |
+| P1 | Distribution et load balancing edge | Route 53 (Anycast DNS), Global Accelerator, CloudFront pour les seules ressources statiques du client, NLB, Cilium L4 (eBPF, Maglev), Envoy L7 (TLS 1.3, HTTP/3, WAF Coraza, limitation de débit, protections contre l'effet de troupeau) |
 | P2 | Authentification, chiffrement et ségrégation | Keycloak (OAuth 2.1 + PKCE, DPoP), OPA, SPIFFE/SPIRE (mTLS intra-cluster), AWS KMS (HSM FIPS 140-3 niveau 3), MLS, VPN WireGuard, Bastion durci, Suricata |
 | P3 | Services modulaires et client offline-first | Microservices Node.js/TypeScript par bounded context, Centrifugo en réception seule, Kafka, Redis, PostgreSQL sous Patroni, S3 ; client React/MobX, Sync Engine en Web Worker, IndexedDB chiffré |
 | P4 | Journalisation et watchdog | OpenTelemetry, ClickHouse, Loki, Grafana, Falco eBPF avec quarantaine en moins de 2 s, journal d'audit sur S3 Object Lock |
@@ -105,7 +105,8 @@ Les décisions structurantes sont indexées au §10 de [02 — Architectures cou
 | Latence de bout en bout | p99 < 200 ms | NFR-PERF-01 |
 | Taille maximale d'un groupe | 500 membres | NFR-SCAL-02 |
 | Disponibilité | SLO 99,95 % ; SLA contractuel 99,9 % | NFR-DISP-01, NFR-DISP-02 |
-| RPO | 0 jusqu'à la perte d'une zone de disponibilité ; ≤ 1 s en cas de perte d'une région | NFR-RES-01 |
+| RPO des données transactionnelles | 0 jusqu'à la perte d'une zone de disponibilité ; ≤ 1 s en cas de perte d'une région | NFR-RES-01 |
+| RPO des objets binaires (pièces jointes) | 0 jusqu'à la perte d'une zone de disponibilité ; ≤ 15 min en cas de perte d'une région | NFR-RES-01, NFR-RES-09 |
 | RTO | < 10 s pour la promotion du primaire PostgreSQL ; ≤ 60 s pour la perte d'une zone ; ≤ 30 min pour la perte d'une région | NFR-RES-01 |
 | Pièces jointes | ≤ 100 Mio par fichier ; URL pré-signées valides 300 s ; purge des objets orphelins après 24 h | NFR-SEC-10 |
 | Isolement d'un pod compromis | < 2 s (Falco eBPF) | NFR-SEC-07 |
@@ -136,11 +137,11 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 
 | Chemin | Contenu | Prompt | Statut |
 | --- | --- | --- | --- |
-| [CLAUDE.md](CLAUDE.md) | Référentiel de gouvernance de la spécification | — | Livré |
+| [CLAUDE.md](CLAUDE.md) | Référentiel de gouvernance de la spécification | — | Livré, révisé au prompt 2 (RPO par nature de donnée, principe d'arbitrage) |
 | [README.md](README.md) | Point d'entrée exécutif | 1, mis à jour en 6 | Livré (version du prompt 1) |
-| [docs/01-cadrage-et-nfr.md](docs/01-cadrage-et-nfr.md) | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 | Livré |
-| [docs/02-architectures-couplees.md](docs/02-architectures-couplees.md) | Vue d'ensemble, 4 plans couplés, plans d'accès, flux réseau | 1 | Livré |
-| `docs/03-donnees-et-flux.md` | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 | À venir |
+| [docs/01-cadrage-et-nfr.md](docs/01-cadrage-et-nfr.md) | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 | Livré, révisé au prompt 2 |
+| [docs/02-architectures-couplees.md](docs/02-architectures-couplees.md) | Vue d'ensemble, 4 plans couplés, plans d'accès, flux réseau, haute disponibilité des données, reprise régionale | 1 | Livré, révisé au prompt 2 |
+| [docs/03-donnees-et-flux.md](docs/03-donnees-et-flux.md) | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 | Livré |
 | `api/openapi.yaml` | Contrat REST public, OpenAPI 3.1.0 | 3 | À venir |
 | `api/asyncapi.yaml` | Contrat événementiel WebSocket et Kafka, AsyncAPI 3.0.0 | 3 | À venir |
 | `docs/04-securite-mitre-finops.md` | Défense en profondeur, couverture MITRE ATT&CK, modèle FinOps | 4 | À venir |
@@ -154,7 +155,7 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 
 | Préfixe | Objet | Défini dans |
 | --- | --- | --- |
-| `DEC-xx` | Décision structurante justifiée selon 4 axes | [01](docs/01-cadrage-et-nfr.md), [02](docs/02-architectures-couplees.md) |
+| `DEC-xx` | Décision structurante justifiée selon 4 axes | [01](docs/01-cadrage-et-nfr.md), [02](docs/02-architectures-couplees.md), [03](docs/03-donnees-et-flux.md) |
 | `ADR-001` à `ADR-003` | Décision formalisée dans un fichier dédié de `adr/` | Prompt 4 |
 | `NFR-xxx-xx` | Exigence non fonctionnelle avec seuil et méthode de vérification | [01](docs/01-cadrage-et-nfr.md) |
 | `H-xx` | Hypothèse de dimensionnement | [01](docs/01-cadrage-et-nfr.md) |
@@ -163,3 +164,4 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 | `S-xx` | Scénario de panne, avec RPO et RTO | [01](docs/01-cadrage-et-nfr.md) |
 | `F-xx`, `FX-xx` | Flux réseau autorisé, flux explicitement interdit | [02](docs/02-architectures-couplees.md) |
 | `PO-xx` | Point ouvert soumis à arbitrage | [01](docs/01-cadrage-et-nfr.md) |
+| `FM-xx` | Mode de défaillance de la matrice FMEA | [03](docs/03-donnees-et-flux.md) |
