@@ -2,10 +2,10 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Livré (prompt 2), révisé (prompt 4 : autorisation par objet de la synchronisation, présence de `device_id` ; prompt 5 : établissement de la connexion temps réel, rétention des pièces jointes, FMEA) |
+| Statut | Livré (prompt 2), révisé (prompt 4 : autorisation par objet de la synchronisation, présence de `device_id` ; prompt 5 : établissement de la connexion temps réel, rétention des pièces jointes, FMEA ; prompt 6 : stockage historique des messages, souscriptions côté serveur) |
 | Référentiel | [CLAUDE.md](../CLAUDE.md) |
 | Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [02 — Architectures couplées](02-architectures-couplees.md), [ADR-001](../adr/001-uuidv7-et-idempotence.md) |
-| Identifiants introduits | `DEC-16` à `DEC-22`, `FM-xx` (modes de défaillance) |
+| Identifiants introduits | `DEC-16` à `DEC-22`, `DEC-29`, `FM-xx` (modes de défaillance) |
 
 Ce document spécifie le modèle de données, les identifiants et leur ordre, le stockage serveur et local, les cinématiques critiques et la matrice FMEA. Il s'appuie sur les composants des plans P1 à P4 décrits dans [02 — Architectures couplées](02-architectures-couplees.md). Les champs cités ici sont des champs logiques : leur forme exacte (types, formats, codes d'erreur) est fixée par les contrats [api/openapi.yaml](../api/openapi.yaml) et [api/asyncapi.yaml](../api/asyncapi.yaml), qui reprennent à l'identique les noms du §3.4 de [CLAUDE.md](../CLAUDE.md).
 
@@ -113,7 +113,7 @@ erDiagram
 | `DEVICE` | BC-01 | `pg-core.identity` | 1 500 000 actifs (H-01 × H-03) | Jusqu'à révocation, puis 30 jours |
 | `CONVERSATION`, `MEMBERSHIP` | BC-02 | `pg-core.conversation` | De l'ordre de 50 000 000 appartenances, pour 50 conversations par utilisateur (paramètre de dimensionnement) | Durée de vie de la conversation |
 | `MLS_GROUP`, `KEY_PACKAGE` | BC-05 | `pg-core.mls` | Un groupe par conversation ; quelques KeyPackages d'avance par terminal | KeyPackages jusqu'à consommation ou expiration |
-| `MESSAGE` | BC-03 | `pg-messages.messaging` | 72 000 000 par jour (H-07), 3,24 To par membre (H-10) | 30 jours (H-09) |
+| `MESSAGE` | BC-03 | `pg-messages.messaging`, puis stockage historique S3 | 72 000 000 par jour (H-07) ; dans PostgreSQL, 8 partitions au plus, soit 864 Go par membre (8 × 108 Go, H-10) ; dans le stockage historique, 1 725 Go (75 Go par jour × 23 jours) | 30 jours (H-09) : 7 jours dans PostgreSQL (H-26), jours 8 à 30 dans le stockage historique (DEC-29) |
 | `ATTACHMENT` | BC-06 | `pg-core.attachments` | 720 000 par jour (H-17) | 30 jours (H-25), politique propre, indépendante de la rétention des messages ; 24 h si orpheline |
 | `DELIVERY_POINTER` | BC-04 | `pg-messages.sync` | Terminaux × conversations, de l'ordre de 75 000 000 lignes | Durée de l'appartenance |
 | `READ_POINTER` | BC-04 | `pg-messages.sync` | Utilisateurs × conversations, de l'ordre de 50 000 000 lignes | Durée de l'appartenance |
@@ -197,7 +197,7 @@ Le choix des identifiants et de l'en-tête `Idempotency-Key` sur lequel repose c
 
 | Table | Partitionnement | Clé primaire et index | Maintenance |
 | --- | --- | --- | --- |
-| `messaging.message` | Par plage de `msg_id`, une partition par jour UTC. Bornes : plus petit UUIDv7 du jour J inclus, plus petit UUIDv7 du jour J+1 exclu | Clé primaire `msg_id` ; index (`conversation_id`, `msg_id`) pour la synchronisation et l'historique ; index (`sender_device_id`, `client_msg_id`) pour la déduplication | Partitions créées 7 jours à l'avance par une tâche planifiée ; au-delà de 31 jours (H-09 plus un jour de marge), détachement concurrent puis suppression |
+| `messaging.message` | Par plage de `msg_id`, une partition par jour UTC. Bornes : plus petit UUIDv7 du jour J inclus, plus petit UUIDv7 du jour J+1 exclu | Clé primaire `msg_id` ; index (`conversation_id`, `msg_id`) pour la synchronisation et l'historique ; index (`sender_device_id`, `client_msg_id`) pour la déduplication | Partitions créées 7 jours à l'avance par une tâche planifiée ; à 8 jours, archivage dans le stockage historique selon le protocole du §3.5, puis détachement concurrent et suppression (DEC-29) |
 | `sync.delivery_pointer` | Par hachage de `device_id`, 16 partitions | Clé primaire (`device_id`, `conversation_id`) | Mise à jour monotone : la nouvelle valeur est le maximum de l'ancienne et de la valeur reçue |
 | `sync.read_pointer` | Par hachage de `user_id`, 16 partitions | Clé primaire (`user_id`, `conversation_id`) | Mise à jour monotone, identique |
 | `messaging.stability_watermark` | Aucun (une ligne) | — | Mise à jour par `messaging-writer` après chaque lot |
@@ -212,13 +212,13 @@ Décision : la table des messages est partitionnée par plage de `msg_id`, chaqu
 | Axe | Justification |
 | --- | --- |
 | Latence | Une synchronisation `since_msg_id` n'interroge que les partitions postérieures au curseur, en général une ou deux. |
-| Sécurité | La rétention (H-09, NFR-PRIV-02) s'applique par suppression de partitions entières : aucune ligne expirée ne subsiste par oubli d'une purge ligne à ligne. |
+| Sécurité | Les messages quittent PostgreSQL par partitions entières, après archivage vérifié (DEC-29), et la rétention (H-09, NFR-PRIV-02) s'applique par expiration d'objets journaliers entiers : aucune ligne expirée ne subsiste par oubli d'une purge ligne à ligne. |
 | FinOps | La suppression d'une partition ne génère ni volume de WAL ni travail de nettoyage, contrairement à 72 000 000 suppressions unitaires par jour. |
 | Complexité d'implémentation | Les contraintes d'unicité d'une table partitionnée doivent inclure la clé de partition : l'unicité du couple (`sender_device_id`, `client_msg_id`) est donc assurée par `messaging-writer` (DEC-18), non par la base. Le plan d'exécution de la synchronisation est validé pour les profils extrêmes (1 000 conversations, absence de 7 jours). |
 
 ### 3.2 Vue de synchronisation
 
-`sync-api` (BC-04) lit les messages possédés par BC-03 à travers une vue en lecture seule, `messaging.sync_feed`, et lit la ligne `messaging.stability_watermark`. La vue n'expose que les colonnes nécessaires à la synchronisation ; elle est versionnée et soumise aux mêmes règles de compatibilité qu'une API. `sync-api` l'interroge sur les réplicas de `pg-messages`. La lecture du filigrane et celle des messages ont lieu dans la même transaction, sur le même nœud, ce qui garantit leur cohérence.
+`sync-api` (BC-04) lit les messages possédés par BC-03 à travers une vue en lecture seule, `messaging.sync_feed`, et lit la ligne `messaging.stability_watermark`. La vue n'expose que les colonnes nécessaires à la synchronisation ; elle est versionnée et soumise aux mêmes règles de compatibilité qu'une API. `sync-api` l'interroge sur les réplicas de `pg-messages`. La lecture du filigrane et celle des messages ont lieu dans la même transaction, sur le même nœud, ce qui garantit leur cohérence. Pour un curseur antérieur à la frontière historique, lue dans la même transaction, `sync-api` lit le stockage historique (§3.5, DEC-29) ; la vue reste son seul accès à la base de BC-03.
 
 ### DEC-22 — Synchronisation servie par les réplicas à travers une vue publiée
 
@@ -227,7 +227,7 @@ Décision : la synchronisation lit une vue publiée par BC-03 sur les réplicas 
 | Axe | Justification |
 | --- | --- |
 | Latence | Une API interne ajouterait un saut et une sérialisation sur le chemin de NFR-PERF-05 (p99 < 100 ms) ; le réveil par Kafka renvoie au terminal en long-polling le message, comme provisoire, dès sa consommation. |
-| Sécurité | Rôle PostgreSQL dédié, limité à la vue et à la ligne du filigrane, sur les réplicas uniquement ; aucun droit d'écriture. |
+| Sécurité | Rôle PostgreSQL dédié, limité à la vue, à la ligne du filigrane et à celle de la frontière historique, sur les réplicas uniquement ; aucun droit d'écriture. Rôle IAM en lecture seule sur le stockage historique. |
 | FinOps | Les réplicas synchrones, déjà payés pour la résilience, absorbent la charge de lecture : aucune instance supplémentaire n'est nécessaire. |
 | Complexité d'implémentation | La vue est un contrat à versionner. Chaque instance de `sync-api` consomme l'intégralité de `msg` (5 000 msg/s au nominal), un volume modeste pour un processus Node.js qui ne fait que filtrer par appartenance. |
 
@@ -277,7 +277,7 @@ Décision : `msg` et `read_pointers` ont chacun 48 partitions, et ce nombre n'es
 | Étape | Règle |
 | --- | --- |
 | Périmètre d'appartenance | `sync-api` obtient l'ensemble des appartenances de l'utilisateur du jeton : pour chaque conversation, la date d'entrée et, le cas échéant, la date de sortie, ainsi que le point d'entrée du terminal du jeton dans le groupe MLS. Source : cache Redis alimenté par `conversation-api`, ou `conversation-api` directement si le cache est indisponible (FM-01). |
-| Filtrage en base | La requête sur `messaging.sync_feed` est restreinte aux conversations du périmètre et, pour chacune, aux `msg_id` compris entre le point d'entrée du terminal et la date de sortie éventuelle. Les pointeurs sont restreints aux mêmes conversations. |
+| Filtrage en base | La requête sur `messaging.sync_feed`, ou la lecture des segments du stockage historique (§3.5), est restreinte aux conversations du périmètre et, pour chacune, aux `msg_id` compris entre le point d'entrée du terminal et la date de sortie éventuelle. Les pointeurs sont restreints aux mêmes conversations. |
 | Contrôle avant sérialisation | Chaque objet lu, message ou pointeur, est revérifié contre le périmètre avant d'entrer dans la réponse ; un objet hors périmètre est écarté et compté par une métrique d'alerte, car il révèle un défaut du filtrage. Les messages provisoires, issus de la consommation du topic `msg` et non de la base, passent par le même contrôle. |
 | Indisponibilité | Si le périmètre ne peut être établi, ni par le cache ni par `conversation-api`, `sync-api` répond `503` avec `Retry-After`. Une réponse n'est jamais servie sans filtrage, ni à partir d'un périmètre partiel. |
 | Membre retiré | Les messages postérieurs à la sortie ne sont plus renvoyés ; les pointeurs de la conversation non plus. Le terminal conserve ce qu'il a déjà reçu, chiffré dans son stockage local. |
@@ -298,6 +298,57 @@ Règles de présence :
 - La protection est appliquée par le serveur lors de la construction de la réponse : `sync-api` construit chaque pointeur à partir d'une liste explicite des champs autorisés pour le contexte, et non en retirant des champs d'un objet complet. Il n'appartient pas au client de masquer le champ, et un client modifié n'obtient pas davantage d'information.
 - Raison : l'identifiant de terminal d'un autre membre renseignerait sur le nombre et l'activité de ses terminaux, information sans utilité pour l'affichage des statuts (OWASP API3).
 - Vérification : tests de contrat sur les quatre contextes ci-dessus, qui échouent si un pointeur d'un autre membre porte `device_id` ou si un champ porte la valeur `null` ; test d'autorisation qui injecte en base un message et un pointeur d'une conversation hors périmètre et vérifie qu'ils n'apparaissent dans aucune page.
+
+### 3.5 Stockage historique des messages
+
+PostgreSQL ne conserve que la fenêtre opérationnelle des 7 derniers jours (H-26). Les messages des jours 8 à 30 de la rétention serveur (H-09) résident dans un stockage historique sur S3, que la synchronisation lit sans jamais y écrire. Ce découpage met en œuvre le levier O-HIST retenu au prompt 6 ([04](04-securite-mitre-finops.md), §5.7). Il ne modifie ni la durée de rétention, ni les contrats `api/`.
+
+| Élément | Règle |
+| --- | --- |
+| Fenêtre opérationnelle | Partitions journalières des 7 derniers jours dans `pg-messages`, plus la partition du jour en cours d'archivage, soit 8 partitions au plus en régime établi. |
+| Compartiment | Compartiment dédié en région primaire, répliqué à Francfort par la réplication inter-régions avec S3 Replication Time Control. Chiffrement SSE-KMS par une clé multirégionale propre à cet usage, versionnement activé (condition de la réplication), accès public bloqué. |
+| Format | Pour chaque jour, 256 objets, un par compartiment de hachage de `conversation_id`, soit environ 290 Mo par objet (75 Go par jour / 256). Dans chaque objet, les messages sont groupés par conversation et triés par `msg_id` ; un index final donne, pour chaque conversation, la position, la longueur, le nombre de messages et les `msg_id` extrêmes de son segment. Un manifeste par jour liste les objets, leurs empreintes SHA-256, leurs nombres de messages et l'empreinte globale du jour. Les champs exportés sont ceux de la vue `messaging.sync_feed`, à l'identique. |
+| Écriture | Par `history-archiver` (BC-03) seul, en écriture conditionnelle qui refuse l'écrasement d'un objet existant (F-40). Aucune identité ne détient de droit de suppression : seule la règle de cycle de vie supprime (FX-11). |
+| Lecture | Par `sync-api` seul, en lecture limitée au préfixe des objets, par le point de terminaison VPC (F-41). L'index d'un objet est lu une fois par lecture partielle puis conservé en mémoire, l'objet étant immuable ; les segments des conversations du périmètre sont lus par lectures partielles parallèles, au plus 32 simultanées par requête. |
+| Rétention | Règle de cycle de vie qui expire les objets d'un jour 23 jours après leur création, soit au 31e jour de leur contenu (H-09 et un jour de marge, comme les partitions PostgreSQL jusqu'au prompt 5) ; versions non courantes expirées après 1 jour ; règle identique sur la réplique de Francfort. |
+| Frontière | La ligne `messaging.history_boundary` porte le plus petit `msg_id` servi par PostgreSQL. `sync-api` la lit dans la même transaction que le filigrane (§3.2) : un curseur antérieur à la frontière est servi par le stockage historique, les autres par la vue. La frontière n'avance qu'à l'issue du protocole d'archivage. |
+
+Protocole d'archivage, exécuté chaque jour pour la partition du jour J−8 :
+
+| Étape | Contrôle | Condition pour poursuivre |
+| --- | --- | --- |
+| 1. Gel | Âgée de 8 jours, la partition est hors de la rétention de Kafka (7 jours, H-11) : aucun rejeu ne peut plus y écrire. Elle est passée en lecture seule (retrait du droit d'insertion de `messaging-writer` et déclencheur de refus). Tous ses messages sont stables, le filigrane ayant au plus 15 s de retard (DEC-16). | Gel confirmé |
+| 2. Empreinte source | Sur un réplica, dans une transaction en lecture répétable : nombre de messages, `msg_id` extrêmes, empreinte SHA-256 de la suite, ordonnée par `msg_id`, des couples formés du `msg_id` et de l'empreinte SHA-256 de la ligne exportée. | Empreinte inscrite au journal d'archivage |
+| 3. Export | Objets et manifeste téléversés en plusieurs parties, avec une somme de contrôle SHA-256 vérifiée par S3 à la réception de chaque partie et de l'objet complet. | Tous les objets acceptés par S3 |
+| 4. Vérification indépendante | Un processus distinct de l'export relit tous les objets depuis S3, recalcule le nombre de messages et l'empreinte, et les compare à l'étape 2. Il compare en outre octet à octet 1 000 messages tirés au hasard avec les lignes de la partition. | Égalité stricte du nombre et de l'empreinte ; 0 écart sur l'échantillon |
+| 5. Réplication | Statut de réplication terminé pour chaque objet et pour le manifeste ; sommes de contrôle des répliques de Francfort relues et identiques. | 100 % des objets répliqués et conformes |
+| 6. Bascule de lecture | Avancée de `messaging.history_boundary` au début du jour J−7, puis attente de 120 s, supérieure à la durée maximale d'une requête de synchronisation (`wait_seconds` ≤ 30 s) et à la durée de cache de la frontière dans `sync-api` (60 s). | Aucun accès à la partition pendant l'attente |
+| 7. Suppression | Détachement concurrent de la partition, puis suppression ; événement d'archivage scellé dans le journal d'audit (manifeste, empreinte, horodatages des étapes). | — |
+
+Si une étape échoue, la partition reste dans PostgreSQL et la frontière n'avance pas : l'échec est signalé et l'archivage est rejoué au cycle suivant. Aucune donnée source n'est supprimée sans que les étapes 1 à 5 aient réussi (NFR-RES-11). Chaque jour de retard ajoute une partition de 96 à 108 Go selon le facteur d'index (O-IDX) ; les seuils d'occupation de 70, 75 et 80 % (A1) déclenchent alors l'alerte, puis l'extension à chaud du volume (FM-16).
+
+Service de la synchronisation par le stockage historique :
+
+| Sujet | Règle |
+| --- | --- |
+| Contrat | `GET /v1/sync` est inchangé : mêmes paramètres, même schéma de réponse, même ordre par `msg_id`, même pagination par `next_since_msg_id` et `has_more`, mêmes codes (`410` au-delà de la rétention, `503` avec `Retry-After` si le stockage historique est indisponible). Une page servie par le stockage historique s'arrête à la frontière, avec `has_more` vrai ; la page suivante est servie par la vue. |
+| Autorisation | Périmètre d'appartenance, point d'entrée du terminal et date de sortie du §3.4 appliqués à l'identique, avec le même contrôle de chaque objet avant sérialisation : la source n'est qu'un paramètre du module de lecture. |
+| Contenu | Uniquement des messages stables. Aucun message provisoire ni aucun pointeur n'est lu dans le stockage historique : les pointeurs restent dans `pg-messages`. |
+| Latence | p99 < 500 ms par page pour une requête dont le curseur précède la frontière (NFR-PERF-09). NFR-PERF-05 (p99 < 100 ms) s'applique à toutes les autres requêtes : l'exemption ne couvre que les curseurs de plus de 7 jours. |
+| Ordre et complétude | Entre les étapes 5 et 7, le jour archivé est présent dans les deux sources, et la frontière n'avance qu'après vérification : aucun message ne manque et aucun n'apparaît sous le curseur d'un terminal (NFR-RES-03). |
+
+### DEC-29 — Fenêtre opérationnelle de 7 jours dans PostgreSQL, stockage historique sur S3 au-delà
+
+Décision : `pg-messages` ne conserve que les 7 derniers jours de messages. Les jours 8 à 30 sont archivés chaque jour sur S3 par `history-archiver`, selon un protocole qui vérifie l'intégrité et la réplication de l'export avant toute suppression de la partition source, puis servis par `sync-api` sans modification des contrats.
+
+| Axe | Justification |
+| --- | --- |
+| Latence | Les requêtes soumises à NFR-PERF-05 ne lisent que PostgreSQL, dont le volume de messages est divisé par près de 4 (8 partitions au lieu de 31). Seules les synchronisations de terminaux absents depuis plus de 7 jours lisent S3, avec un objectif propre de 500 ms au p99 par page : l'exemption de NFR-PERF-05 est limitée à ces requêtes (arbitrage du prompt 6). |
+| Sécurité | Contenus MLS déjà chiffrés, chiffrés au repos par SSE-KMS ; écriture conditionnelle sans écrasement, aucun droit de suppression ; autorisation par objet inchangée ; expiration à 31 jours par cycle de vie, contrôlée chaque jour (NFR-PRIV-02) ; chaque archivage est tracé dans le journal d'audit. |
+| FinOps | −1 470 € par mois (O-HIST, §5.7 de [04](04-securite-mitre-finops.md)) : volumes `pg-messages` de 1 150 Go par membre au lieu de 4 850 Go, sauvegardes et volumes du pilot light réduits d'autant, pour 1 725 Go stockés sur S3 et répliqués. |
+| Complexité d'implémentation | Un composant à écrire et à exploiter (`history-archiver`) et son protocole d'intégrité en 7 étapes ; un second chemin de lecture dans `sync-api`, couvert par un test d'équivalence entre les deux sources ; une frontière à faire avancer de façon sûre. |
+
+Alternatives écartées : conservation des 30 jours dans PostgreSQL (scénario S0, au-dessus du budget) ; réduction de la rétention à 21 jours (P1, refusée provisoirement, PO-01) ; export vers un format en colonnes interrogé par un moteur de requêtes sur S3 (latence de l'ordre de la seconde par requête, incompatible avec l'objectif de 500 ms) ; suppression de la partition dès la fin de l'export, sans vérification ni réplication confirmée (risque de perte non détectée, contraire à NFR-RES-11).
 
 ## 4. Stockage local chiffré
 
@@ -466,6 +517,7 @@ sequenceDiagram
     participant CEN as Centrifugo
     participant SYN as sync-api
     participant MSG as messaging-api
+    participant HIS as Stockage historique S3
 
     Note over SE: Réseau indisponible
     U->>UI: rédaction d'un message
@@ -486,7 +538,7 @@ sequenceDiagram
     SYN-->>SE: jeton de connexion à usage unique, 300 s
     SE->>CEN: connexion WebSocket, jeton dans les données de connexion, demande de reprise
     CEN->>SYN: proxy de connexion : signature, statut du terminal, versions, jti
-    SYN-->>CEN: utilisateur, échéance de 300 s, canaux conversation:{conversation_id} souscrits côté serveur
+    SYN-->>CEN: utilisateur, échéance de 300 s, canaux personal:#35;{user_id} et conversation:{conversation_id} souscrits côté serveur
     alt Reprise possible dans l'historique de 120 s
         CEN-->>SE: publications manquées
     else Reprise impossible
@@ -495,6 +547,12 @@ sequenceDiagram
     loop Tant que has_more est vrai
         SE->>ENV: GET /v1/sync?since_msg_id=curseur&limit=100&wait_seconds=0
         ENV->>SYN: requête autorisée
+        alt Curseur antérieur à la frontière historique (plus de 7 jours)
+            SYN->>HIS: lectures partielles des segments du périmètre
+            HIS-->>SYN: messages stables archivés, page arrêtée à la frontière
+        else Curseur postérieur à la frontière
+            SYN->>SYN: lecture de messaging.sync_feed sur un réplica
+        end
         SYN-->>SE: messages stables, messages provisoires, pointeurs, next_since_msg_id, has_more
         SE->>SE: application des Commits MLS par époque, déchiffrement
         SE->>IDB: fusion ordonnée par msg_id, convergence des doublons, avancée du curseur
@@ -633,5 +691,7 @@ Décision : un message qui référence une pièce jointe n'est accepté qu'une f
 | FM-12 | Indisponibilité de S3 | Erreurs sur les PUT et GET côté terminal ; métriques d'erreur S3 ; notifications de création absentes | Plus de nouvelle pièce jointe ni de téléchargement ; les messages texte ne sont pas affectés | Le terminal met la pièce jointe en file dans IndexedDB (état à téléverser) et réessaie avec gigue ; le message qui la référence reste dans l'outbox jusqu'au téléversement (DEC-21) ; les copies déjà en cache restent lisibles | 4 | 2 | 3 | 24 |
 | FM-13 | Perte du VPN WireGuard ou du Bastion | Sondes de santé des passerelles et du Bastion ; connexion synthétique d'exploitation toutes les 5 min | Aucun impact sur le plan Public ; plus d'accès humain d'exploitation | Seconde passerelle WireGuard active dans une autre AZ ; reconstruction du Bastion depuis l'image durcie en ≤ 15 min (S-09). Les mécanismes autonomes (Patroni, KEDA, Falco, délestage) continuent sans intervention | 3 | 2 | 2 | 12 |
 | FM-14 | Indisponibilité du contrôle d'établissement temps réel (proxys de `sync-api`) | Taux d'erreur des proxys mesuré par Centrifugo ; sondes de connexion synthétiques | Nouvelles connexions WebSocket refusées ; connexions établies maintenues, leur rafraîchissement étant réessayé | Les terminaux qui ne peuvent pas se connecter passent en long-polling (FM-04) ; la révocation reste assurée par l'API serveur de Centrifugo (DEC-23) ; retour automatique au rétablissement | 4 | 2 | 2 | 16 |
+| FM-15 | Indisponibilité du stockage historique en lecture | Taux d'erreur des lectures S3 de `sync-api` ; sondes synthétiques de synchronisation à curseur ancien | Les terminaux absents depuis plus de 7 jours ne peuvent pas rattraper leur retard ; les autres synchronisations, l'envoi et le temps réel ne sont pas affectés | `503` avec `Retry-After` sur les seules requêtes à curseur antérieur à la frontière ; le terminal réessaie avec gigue (NFR-SEC-14) et conserve son curseur ; retour automatique au rétablissement de S3 | 4 | 2 | 2 | 16 |
+| FM-16 | Échec ou écart de l'archivage d'une partition | Échec d'une étape du protocole du §3.5 ; écart d'empreinte ou réplication incomplète ; alertes d'occupation à 70 et 75 % | Aucune perte : la partition reste dans PostgreSQL et la frontière n'avance pas ; l'occupation croît de 96 à 108 Go par jour de retard | Archivage rejoué au cycle suivant ; extension à chaud du volume à 75 % d'occupation (A1) ; investigation obligatoire de tout écart d'empreinte avant nouvelle tentative | 3 | 3 | 2 | 18 |
 
 Aucun mode de défaillance n'atteint le seuil de 100. FM-05 se situe dans la zone de surveillance renforcée : sa cotation d'occurrence sera confirmée par les tests de charge à 5 000 msg/s et par la mesure du débit réel des consommateurs (paramètre de DEC-19). FM-13 est coté pour une panne isolée : survenant pendant un incident sur le plan Public, sa gravité monterait à 7, soit une criticité de 28, ce qui justifie la seconde passerelle active et la reconstruction automatisée du Bastion.

@@ -53,13 +53,14 @@ servers:
       événements sont transmis dans le champ `data` des publications du
       protocole client Centrifugo, au format JSON.
 
-      La connexion est authentifiée par un jeton de connexion, et chaque
-      canal `conversation:{conversation_id}` par un jeton de souscription,
-      tous deux obtenus par `POST /v1/realtime/tokens` (contrat
-      `api/openapi.yaml`). Sur repli, les mêmes messages sont obtenus par
+      La connexion est authentifiée par un jeton de connexion obtenu par
+      `POST /v1/realtime/tokens` (contrat `api/openapi.yaml`). Les canaux
+      sont souscrits côté serveur ; la souscription côté client est
+      désactivée et aucun jeton de souscription n'existe. Sur repli, les
+      mêmes messages sont obtenus par
       `GET /v1/sync` avec `wait_seconds`.
     security:
-      - $ref: '#/components/securitySchemes/centrifugoTokens'
+      - $ref: '#/components/securitySchemes/centrifugoConnectionToken'
   kafka:
     host: kafka-bootstrap.messaging.svc.cluster.local:9093
     protocol: kafka-secure
@@ -80,9 +81,10 @@ channels:
     title: Canal personnel
     summary: Événements propres à l'utilisateur, synchronisation entre ses terminaux.
     description: |
-      Le séparateur `#` active la restriction native de Centrifugo : seul
-      l'utilisateur dont l'identifiant suit `#` peut s'abonner ; aucun
-      jeton de souscription n'est requis. Porte le pointeur de lecture de
+      Souscrit côté serveur à l'établissement de la connexion, pour le seul
+      utilisateur du jeton. Le séparateur `#`, qui restreint nativement le
+      canal à l'utilisateur nommé, est conservé en défense contre une
+      erreur de configuration. Porte le pointeur de lecture de
       l'utilisateur, pour aligner ses autres terminaux, et les événements
       de durabilité de ses pièces jointes.
     servers:
@@ -101,10 +103,9 @@ channels:
     title: Canal de conversation
     summary: Nouveaux messages et statuts d'une conversation.
     description: |
-      Souscription accordée par `sync-api` après contrôle d'appartenance :
-      côté serveur à l'établissement de la connexion, ou par l'API serveur
-      lorsqu'un membre rejoint la conversation ; un jeton de souscription
-      n'est utilisé qu'en repli. Le retrait d'un membre entraîne son
+      Souscrit côté serveur après contrôle d'appartenance par `sync-api` :
+      à l'établissement de la connexion, ou par l'API serveur lorsqu'un
+      membre rejoint la conversation. Le retrait d'un membre entraîne son
       désabonnement par l'API serveur de Centrifugo. L'historique du canal est conservé 120 s et
       borné à 100 publications, pour la reprise après une coupure brève.
     servers:
@@ -292,21 +293,21 @@ operations:
 
 components:
   securitySchemes:
-    centrifugoTokens:
+    centrifugoConnectionToken:
       type: http
       scheme: bearer
       bearerFormat: JWT
       description: |
         Jeton de connexion Centrifugo, transmis dans les données de la
-        commande `connect` du protocole client, et jetons de souscription de
-        repli aux canaux `conversation:{conversation_id}`, transmis dans les
-        données de la commande `subscribe`. Émis par
+        commande `connect` du protocole client ; il n'existe pas de jeton de
+        souscription. Émis par
         `POST /v1/realtime/tokens` après vérification du jeton d'accès lié
         par DPoP ; signés en ECDSA P-256 par `sync-api` ; non liés par DPoP.
 
         Centrifugo ne détient aucune clé et ne vérifie aucun jeton : il
-        soumet chaque établissement à `sync-api` par ses proxys de
-        connexion et de souscription.
+        soumet chaque établissement à `sync-api` par son proxy de
+        connexion, qui renvoie aussi la liste des canaux souscrits côté
+        serveur.
 
         - Durée de vie : 300 s, revendications `exp` et `jti` obligatoires ;
           usage unique, l'identifiant `jti` étant consommé au premier usage.
@@ -315,8 +316,8 @@ components:
           avant une révocation est refusé, sans attendre son expiration.
         - Connexion établie : revalidée toutes les 300 s par le proxy de
           rafraîchissement, sans nouveau jeton.
-        - Révocation : désabonnement par l'API serveur lors du retrait d'un
-          membre ; déconnexion sans reconnexion automatique lors de la
+        - Appartenance : souscription et désabonnement par l'API serveur
+          lors de l'ajout et du retrait d'un membre ; déconnexion sans reconnexion automatique lors de la
           révocation d'un terminal ou d'un compte, en 1 s au p99. Ces appels
           sont réessayés depuis une file persistante ; à défaut, la
           revalidation périodique borne la révocation à 300 s.

@@ -114,7 +114,7 @@ tags:
   - name: Pièces jointes
     description: URL pré-signées de téléversement et de téléchargement.
   - name: Temps réel
-    description: Jetons d'accès à la passerelle Centrifugo.
+    description: Jeton de connexion à la passerelle Centrifugo.
 
 paths:
   /v1/messages:
@@ -244,6 +244,15 @@ paths:
         Une page compte au plus `limit` messages stables et 8 Mio de
         chiffré : 100 messages applicatifs de 64 Kio représentent 6,25 Mio,
         la marge couvre un message de gestion de groupe de 1 Mio au plus.
+
+        Curseur de plus de 7 jours : les messages sont servis par le stockage
+        historique (DEC-29), avec les mêmes paramètres, le même schéma, le
+        même ordre et la même autorisation par objet. Une telle page ne
+        contient que des messages stables, s'arrête à la frontière entre
+        stockage historique et base opérationnelle avec `has_more` à `true`,
+        et relève d'un objectif de latence propre (NFR-PERF-09). Si le
+        stockage historique est indisponible, la réponse est `503` avec
+        `Retry-After`, sans effet sur les curseurs récents.
       security:
         - dpopOAuth: [messages:read]
       x-object-level-authorization: >-
@@ -548,17 +557,17 @@ paths:
 
   /v1/realtime/tokens:
     post:
-      operationId: createRealtimeTokens
+      operationId: createRealtimeConnectionToken
       tags: [Temps réel]
-      summary: Obtenir les jetons de connexion et de souscription Centrifugo
+      summary: Obtenir un jeton de connexion Centrifugo
       description: |
         Un navigateur ne peut pas joindre d'en-tête `Authorization` ni de
         preuve DPoP à l'établissement d'un WebSocket. Cette opération,
-        protégée par DPoP, émet donc un jeton de connexion Centrifugo et,
-        sur demande, des jetons de souscription aux canaux
-        `conversation:{conversation_id}`. Le canal `personal:#{user_id}` ne
-        demande pas de jeton : le séparateur `#` le restreint à son
-        utilisateur.
+        protégée par DPoP, émet donc un jeton de connexion Centrifugo. Il
+        n'existe pas de jeton de souscription : les canaux
+        `personal:#{user_id}` et `conversation:{conversation_id}` sont
+        souscrits côté serveur, et le terminal ne peut demander aucune
+        souscription.
 
         - Jeton de connexion : durée de vie de 300 s, à usage unique. Le
           terminal le transmet dans les données de la commande de connexion
@@ -567,12 +576,12 @@ paths:
           terminal et les versions de jetons du terminal et de
           l'utilisateur, puis consomme l'identifiant `jti`. Un jeton déjà
           utilisé, ou émis avant une révocation, est refusé.
-        - Souscriptions : les conversations de l'utilisateur sont souscrites
-          côté serveur à l'établissement de la connexion ; `conversation_ids`
-          reste vide dans le cas général. Un jeton de souscription n'est
-          demandé que pour le chemin de repli, lorsque la souscription côté
-          serveur d'une conversation rejointe a échoué ; il vaut 300 s, est
-          à usage unique et l'appartenance est revérifiée lors de son usage.
+        - Souscriptions : à l'établissement, le proxy de connexion renvoie
+          à Centrifugo le canal personnel et les canaux des conversations
+          dont l'utilisateur est membre. Une conversation rejointe ensuite
+          est ajoutée par l'API serveur de Centrifugo ; tant que cet ajout
+          n'est pas confirmé, la connexion est fermée à sa revalidation
+          suivante et rouverte avec la liste à jour.
         - Connexion établie : Centrifugo la revalide toutes les 300 s auprès
           de `sync-api` (proxy de rafraîchissement), sans nouvel appel du
           terminal à cette opération.
@@ -581,9 +590,9 @@ paths:
           reconnexion automatique ; le retrait d'un membre le désabonne du
           canal. La borne de 300 s reste garantie par la revalidation
           périodique si l'API serveur échoue.
-        - Liaison : les jetons portent l'utilisateur et le terminal du jeton
-          d'accès ; ils ne sont pas liés par DPoP, mais ne sont émis que par
-          cette opération et ne servent qu'une fois.
+        - Liaison : le jeton porte l'utilisateur et le terminal du jeton
+          d'accès ; il n'est pas lié par DPoP, mais n'est émis que par
+          cette opération et ne sert qu'une fois.
 
         Indisponibilité du contrôle de quota : refus `503`
         (`service-unavailable`) ; le terminal passe en long-polling
@@ -593,12 +602,11 @@ paths:
       security:
         - dpopOAuth: [messages:read]
       x-object-level-authorization: >-
-        Un jeton de souscription n'est émis que pour les conversation_id dont
-        l'utilisateur du jeton est membre ; les autres sont absents de
-        subscriptions, sans distinction entre une conversation inexistante et
-        une conversation non autorisée. L'appartenance est revérifiée par le
-        proxy de souscription lors de l'usage du jeton. Aucun jeton n'est
-        émis pour un terminal révoqué (401).
+        L'opération ne reçoit aucun identifiant d'objet. Le jeton émis ne
+        désigne que l'utilisateur et le terminal du jeton d'accès ; les
+        canaux sont attribués par le proxy de connexion après contrôle
+        d'appartenance, jamais par le terminal. Aucun jeton n'est émis pour
+        un terminal révoqué (401).
       x-rate-limit:
         window_seconds: 60
         per_device: 30
@@ -607,15 +615,9 @@ paths:
       parameters:
         - $ref: '#/components/parameters/DPoPProof'
         - $ref: '#/components/parameters/Traceparent'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RealtimeTokensRequest'
       responses:
         '201':
-          description: Jetons émis.
+          description: Jeton émis.
           headers:
             RateLimit-Limit:
               $ref: '#/components/headers/RateLimit-Limit'
@@ -626,17 +628,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/RealtimeTokensResponse'
+                $ref: '#/components/schemas/RealtimeConnectionTokenResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
-        '413':
-          $ref: '#/components/responses/ContentTooLarge'
-        '415':
-          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '503':
@@ -662,7 +660,7 @@ components:
           refreshUrl: https://auth.messagerie.example/realms/public/protocol/openid-connect/token
           scopes:
             messages:write: Envoyer des messages.
-            messages:read: Synchroniser les messages et obtenir les jetons temps réel.
+            messages:read: Synchroniser les messages et obtenir le jeton de connexion temps réel.
             pointers:write: Publier les accusés de remise et le pointeur de lecture.
             attachments:write: Téléverser des pièces jointes.
             attachments:read: Télécharger des pièces jointes.
@@ -1175,7 +1173,7 @@ components:
         next_since_msg_id:
           $ref: '#/components/schemas/Uuid7'
         has_more:
-          description: Vrai si la page est tronquée par limit, par le plafond de 8 Mio ou par celui des pointeurs.
+          description: Vrai si la page est tronquée par limit, par le plafond de 8 Mio, par celui des pointeurs ou par la frontière du stockage historique (DEC-29).
           type: boolean
         stable_until:
           description: Filigrane de stabilité appliqué à cette page (RFC 3339, UTC).
@@ -1344,21 +1342,6 @@ components:
           type: string
           format: date-time
           maxLength: 35
-    RealtimeTokensRequest:
-      title: RealtimeTokensRequest
-      type: object
-      additionalProperties: false
-      required:
-        - conversation_ids
-      properties:
-        conversation_ids:
-          description: Conversations pour lesquelles un jeton de souscription de repli est demandé ; tableau vide dans le cas général, les conversations étant souscrites côté serveur à l'établissement de la connexion.
-          type: array
-          minItems: 0
-          maxItems: 100
-          uniqueItems: true
-          items:
-            $ref: '#/components/schemas/Uuid7'
     Jwt:
       title: Jwt
       description: Jeton JWT au format JWS compact.
@@ -1366,34 +1349,14 @@ components:
       minLength: 1
       maxLength: 4096
       pattern: '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
-    SubscriptionToken:
-      title: SubscriptionToken
-      type: object
-      additionalProperties: false
-      required:
-        - channel
-        - token
-        - expires_at
-      properties:
-        channel:
-          type: string
-          maxLength: 49
-          pattern: '^conversation:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
-        token:
-          $ref: '#/components/schemas/Jwt'
-        expires_at:
-          type: string
-          format: date-time
-          maxLength: 35
-    RealtimeTokensResponse:
-      title: RealtimeTokensResponse
+    RealtimeConnectionTokenResponse:
+      title: RealtimeConnectionTokenResponse
       type: object
       additionalProperties: false
       required:
         - connection_token
         - connection_expires_at
         - personal_channel
-        - subscriptions
       properties:
         connection_token:
           $ref: '#/components/schemas/Jwt'
@@ -1402,15 +1365,10 @@ components:
           format: date-time
           maxLength: 35
         personal_channel:
-          description: Nom du canal personal:#{user_id} de l'utilisateur du jeton.
+          description: Nom du canal personal:#{user_id} de l'utilisateur du jeton, souscrit côté serveur ; fourni pour l'aiguillage des publications reçues.
           type: string
           maxLength: 46
           pattern: '^personal:#[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
-        subscriptions:
-          type: array
-          maxItems: 100
-          items:
-            $ref: '#/components/schemas/SubscriptionToken'
     ProblemDetails:
       title: ProblemDetails
       description: Erreur au format RFC 9457, sans détail d'implémentation interne.

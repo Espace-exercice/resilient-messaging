@@ -4,13 +4,13 @@ Ce dépôt contient la spécification d'architecture d'une plateforme de message
 
 | Attribut | Valeur |
 | --- | --- |
-| Avancement | Prompts 1 à 5 livrés : cadrage, exigences non fonctionnelles, architectures couplées, arbitrages de résilience, modèle de données, cinématiques critiques, contrats d'interface, sécurité défensive, modèle FinOps et ADR, puis révision transverse du prompt 5 (révocation des jetons temps réel, résilience de la limitation de débit, arbitrages budgétaires). Le plan de réalisation (`PLAN.md`) est attendu au prompt 6. Le budget d'infrastructure n'est tenu que dans le scénario S2, sous les conditions de PO-08 (§4) |
+| Avancement | Prompts 1 à 6 livrés : cadrage, exigences non fonctionnelles, architectures couplées, arbitrages de résilience, modèle de données, cinématiques critiques, contrats d'interface, sécurité défensive, modèle FinOps et ADR, revue transverse du prompt 5, décisions d'architecture et plan de réalisation sur 12 semaines ([PLAN.md](PLAN.md)) au prompt 6. Le budget de 15 000 € par mois, support inclus, est tenu par le scénario S2 avec une marge de 197 € ; sa validation pour la production dépend de la confirmation du tarif du support (PO-09, §4) |
 | Référentiel | [CLAUDE.md](CLAUDE.md), qui prévaut sur tout autre document en cas de divergence |
 | Langue | Français ; termes techniques consacrés en anglais |
 
 ## 1. Vision
 
-La plateforme doit acheminer des messages chiffrés de bout en bout entre un million d'utilisateurs actifs mensuels, avec une latence de bout en bout inférieure à 200 ms au p99, sans jamais perdre ni dupliquer un message acquitté, y compris lorsque le réseau du terminal est intermittent ou qu'une zone de disponibilité disparaît. Elle doit le faire sur des terminaux qu'elle ne maîtrise pas, sous un budget d'infrastructure de 15 000 € par mois, et en laissant aux équipes la liberté de faire évoluer chaque domaine fonctionnel indépendamment des autres.
+La plateforme doit acheminer des messages chiffrés de bout en bout entre un million d'utilisateurs actifs mensuels, avec une latence de bout en bout inférieure à 200 ms au p99, sans jamais perdre ni dupliquer un message acquitté, y compris lorsque le réseau du terminal est intermittent ou qu'une zone de disponibilité disparaît. Elle doit le faire sur des terminaux qu'elle ne maîtrise pas, sous un budget de 15 000 € par mois, support d'exploitation inclus, et en laissant aux équipes la liberté de faire évoluer chaque domaine fonctionnel indépendamment des autres.
 
 Trois partis pris structurent la réponse :
 
@@ -18,9 +18,11 @@ Trois partis pris structurent la réponse :
 - **offline-first** : le terminal est la référence de l'historique et de la file d'émission, le serveur n'en conserve que le chiffré nécessaire à la remise ;
 - **Zero Trust** : chaque requête, chaque appel interne et chaque accès d'exploitation fait l'objet d'une authentification et d'une décision d'accès explicites.
 
-## 2. Démarche Spec-Driven Development
+## 2. Démarche de développement piloté par la spécification
 
 ### 2.1 Principes
+
+La démarche suivie, dite Spec-Driven Development, repose sur quatre principes :
 
 - La spécification est la source de vérité : le code est dérivé des contrats et des exigences, jamais l'inverse. Un écart constaté en implémentation se corrige d'abord dans la spécification.
 - Les contrats formels précèdent le code : [api/openapi.yaml](api/openapi.yaml) (OpenAPI 3.1.0) et [api/asyncapi.yaml](api/asyncapi.yaml) (AsyncAPI 3.0.0) font foi pour les interfaces, les erreurs et les limites.
@@ -36,16 +38,22 @@ Trois partis pris structurent la réponse :
 | 3 | `api/openapi.yaml`, `api/asyncapi.yaml` | Contrats REST et événementiels |
 | 4 | `docs/04-securite-mitre-finops.md`, `adr/001` à `adr/003` ; révision de `CLAUDE.md`, `docs/01` à `docs/03` et des contrats | Jetons temps réel, limitation de débit, confidentialité des pointeurs, défense en profondeur, couverture MITRE ATT&CK, modèle FinOps, décisions formalisées |
 | 5 | Mise à jour de `README.md` ; révision de `docs/01` à `docs/04`, des ADR et des contrats | Révocation des jetons temps réel, résilience de la limitation de débit, arbitrages budgétaires, cycle de vie des clés de signature, revue d'architecture croisée |
-| 6 | `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases |
+| 6 | `PLAN.md` ; révision de `CLAUDE.md` (§3.4 et §4), `docs/01` à `docs/04`, ADR-002, des contrats et du `README.md` | Retrait des jetons de souscription, stockage historique des messages (DEC-29), plafond de coût support inclus ; plan de réalisation sur 12 semaines en 4 phases |
 
-### 2.3 Definition of Done d'un livrable de spécification
+### 2.3 Critères d'acceptation d'un livrable de spécification
 
-- Les noms et les valeurs sont conformes aux §3.4 et §4 de [CLAUDE.md](CLAUDE.md) ; toute valeur dérivée montre son calcul.
-- Chaque décision structurante porte un identifiant `DEC-xx` et une justification selon les axes Latence, Sécurité, FinOps et Complexité d'implémentation.
-- Chaque exigence porte un identifiant stable, un seuil mesurable et une méthode de vérification.
-- Les diagrammes sont en Mermaid et passent le parseur officiel.
-- Les liens internes sont relatifs et ne pointent que vers des fichiers existants.
-- Les contrats passent la validation de leur spécification (OpenAPI 3.1.0, AsyncAPI 3.0.0).
+Un livrable de spécification, document ou contrat, est terminé lorsqu'il satisfait les critères suivants (Definition of Done) :
+
+- il ne contient que du Markdown ou du YAML, sans code d'implémentation (`.ts`, `.js`, `.go`, `.sql`, `.tf`, `.hcl`) ni manifeste Kubernetes complet ; seuls de courts extraits de configuration y précisent une exigence ;
+- les noms de routes, de champs, de canaux et de topics, ainsi que les valeurs chiffrées, sont ceux des §3.4 et §4 de [CLAUDE.md](CLAUDE.md) ; toute valeur nouvelle en est dérivée et son calcul est écrit à côté ;
+- chaque décision structurante porte un identifiant `DEC-xx` et une justification selon les axes Latence, Sécurité, FinOps et Complexité d'implémentation ; chaque ADR compare ses options selon les mêmes axes ;
+- chaque exigence porte un identifiant stable, un seuil mesurable et une méthode de vérification ;
+- les diagrammes sont en Mermaid et passent le parseur officiel ;
+- les contrats sont validés par Redocly CLI (OpenAPI 3.1.0) et `@asyncapi/parser` (AsyncAPI 3.0.0), et leurs schémas communs sont strictement identiques ;
+- les liens internes sont relatifs et ne pointent que vers des fichiers existants ;
+- les livrables touchés par la modification sont remis en cohérence, et le statut du fichier est à jour dans la cartographie du §6.
+
+Les critères d'acceptation de la réalisation, établis par phase et rattachés aux exigences, figurent dans [PLAN.md](PLAN.md).
 
 ## 3. Synthèse de l'architecture
 
@@ -89,8 +97,8 @@ flowchart LR
 
 1. Le terminal inscrit le message dans sa file locale avec un `client_msg_id`, puis appelle `POST /v1/messages` avec l'en-tête `Idempotency-Key`.
 2. Envoy applique le WAF et la limitation de débit, OPA vérifie le jeton et la preuve DPoP, `messaging-api` contrôle l'appartenance et attribue un `msg_id` UUIDv7.
-3. Le message est écrit dans le topic `msg` (`acks=all`, `min.insync.replicas=2`), puis acquitté au terminal.
-4. `fanout-worker` publie `NewMessage` sur `conversation:{conversation_id}` ; `messaging-writer` persiste par lots dans PostgreSQL. Les terminaux connectés reçoivent l'événement par WebSocket, sur une connexion ouverte avec un jeton temps réel de 300 s à usage unique, contrôlée par `sync-api` à l'établissement puis toutes les 300 s, et fermée activement en cas de révocation (DEC-23) ; à défaut, par long-polling `GET /v1/sync`.
+3. Le message est écrit dans le topic `msg` (`acks=all`, facteur de réplication 3, `min.insync.replicas=2`), puis acquitté au terminal.
+4. `fanout-worker` publie `NewMessage` sur `conversation:{conversation_id}` ; `messaging-writer` persiste par lots dans PostgreSQL, qui conserve les 7 derniers jours, les jours 8 à 30 étant archivés sur S3 après vérification d'intégrité (DEC-29). Les terminaux connectés reçoivent l'événement par WebSocket. Leur connexion est ouverte avec un jeton de connexion de 300 s à usage unique ; `sync-api` en fixe les canaux à l'établissement, la revalide toutes les 300 s et la ferme dès une révocation (DEC-23). À défaut de WebSocket, le terminal reçoit l'événement par long-polling `GET /v1/sync`.
 5. Les terminaux destinataires accusent la remise par `POST /v1/delivery-acks` et la lecture par `PUT /v1/conversations/{conversation_id}/read-pointer` ; seuls des pointeurs High-Water Mark monotones sont stockés.
 
 Les décisions structurantes sont indexées au §10 de [02 — Architectures couplées](docs/02-architectures-couplees.md). Trois d'entre elles sont formalisées par des ADR : identifiants et idempotence ([ADR-001](adr/001-uuidv7-et-idempotence.md)), passerelle WebSocket ([ADR-002](adr/002-centrifugo-vs-custom-ws.md)), accès d'exploitation ([ADR-003](adr/003-segregation-vpn-wireguard-bastion-suricata.md)).
@@ -111,11 +119,11 @@ Les décisions structurantes sont indexées au §10 de [02 — Architectures cou
 | Pièces jointes | ≤ 100 Mio par fichier ; URL pré-signées valides 300 s ; purge des objets orphelins après 24 h | NFR-SEC-10 |
 | Isolement d'un pod compromis | < 2 s (Falco eBPF) | NFR-SEC-07 |
 | Délestage | N1, N2 et N3 à 10 000, 50 000 et 200 000 messages de lag Kafka | NFR-RES-06 |
-| Budget d'infrastructure | < 15 000 € par mois, soit < 0,015 € / MAU / mois | NFR-COST-01 |
+| Budget mensuel total (infrastructure et support AWS Business) | < 15 000 € par mois, soit < 0,015 € / MAU / mois | NFR-COST-02, NFR-COST-01 |
 
 Les exigences sont définies dans [01 — Cadrage et NFR](docs/01-cadrage-et-nfr.md).
 
-Tenue du budget : le modèle FinOps de [04 — Sécurité, MITRE ATT&CK et FinOps](docs/04-securite-mitre-finops.md) (§5) chiffre le socle S0, qui applique les décisions actées et les leviers d'optimisation (Graviton, KEDA, engagements, persistance par lots, URL pré-signées), à 15 739 € par mois, soit 4,9 % au-dessus du budget. La rétention serveur de 30 jours est maintenue. Le scénario S2 tient le budget à 13 576 € par mois (0,0136 € / MAU / mois) en réduisant le coût de conservation plutôt que sa durée ; il dépend de la levée de la condition suspensive du pilot light réduit et d'une décision d'architecture sur le stockage historique des messages au-delà de 7 jours (PO-08). Le coût complet d'exploitation, support AWS Business compris, s'établit à 14 803 € par mois dans ce scénario ; il est suivi séparément du budget d'infrastructure (NFR-COST-02).
+Tenue du budget : le modèle FinOps de [04 — Sécurité, MITRE ATT&CK et FinOps](docs/04-securite-mitre-finops.md) (§5) chiffre le socle S0, qui applique les décisions actées et les leviers d'optimisation (Graviton, KEDA, engagements, persistance par lots, URL pré-signées), à 15 739 € par mois. La rétention serveur de 30 jours est maintenue. Le scénario S2, retenu au prompt 6 (PO-08), réduit le coût de conservation plutôt que sa durée : 13 576 € d'infrastructure par mois (0,0136 € / MAU / mois), 14 803 € support AWS Business compris. Le plafond de 15 000 € s'entend support inclus (NFR-COST-02) ; la marge de 197 € suppose la levée de toutes les conditions de S2. Si l'exercice de reprise ne valide pas le pilot light réduit (A2), le coût complet de S2 atteint 15 204 €. La confirmation du tarif du support est une dépendance financière du budget de production (DEP-FIN-01 de [PLAN.md](PLAN.md), PO-09).
 
 ## 5. Socle normatif
 
@@ -140,18 +148,18 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 
 | Chemin | Contenu | Prompt | Statut |
 | --- | --- | --- | --- |
-| [CLAUDE.md](CLAUDE.md) | Référentiel de gouvernance de la spécification | — | Livré, révisé aux prompts 2 (RPO par nature de donnée, principe d'arbitrage), 4 (route des jetons temps réel) et 5 (attribution de la mise à jour du README au prompt 5 et de `PLAN.md` au prompt 6) |
-| [README.md](README.md) | Point d'entrée exécutif | 1, mis à jour en 5 | Livré, révisé au prompt 4, mis à jour au prompt 5 |
-| [docs/01-cadrage-et-nfr.md](docs/01-cadrage-et-nfr.md) | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 | Livré, révisé aux prompts 2, 4 et 5 |
-| [docs/02-architectures-couplees.md](docs/02-architectures-couplees.md) | Vue d'ensemble, 4 plans couplés, plans d'accès, flux réseau, haute disponibilité des données, reprise régionale | 1 | Livré, révisé aux prompts 2, 4 et 5 |
-| [docs/03-donnees-et-flux.md](docs/03-donnees-et-flux.md) | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 | Livré, révisé aux prompts 4 et 5 |
-| [api/openapi.yaml](api/openapi.yaml) | Contrat REST public, OpenAPI 3.1.0 | 3 | Livré, révisé aux prompts 4 et 5 |
-| [api/asyncapi.yaml](api/asyncapi.yaml) | Contrat événementiel WebSocket et Kafka, AsyncAPI 3.0.0 | 3 | Livré, révisé aux prompts 4 et 5 |
-| [docs/04-securite-mitre-finops.md](docs/04-securite-mitre-finops.md) | Défense en profondeur, couverture MITRE ATT&CK, arbitrages de sécurité, modèle FinOps | 4 | Livré, révisé au prompt 5 |
+| [CLAUDE.md](CLAUDE.md) | Référentiel de gouvernance de la spécification | — | Livré, révisé aux prompts 2 (RPO par nature de donnée, principe d'arbitrage), 4 (route des jetons temps réel), 5 (attribution de la mise à jour du README au prompt 5 et de `PLAN.md` au prompt 6) et 6 (retrait des jetons de souscription au §3.4, budget mensuel total support inclus au §4) |
+| [README.md](README.md) | Point d'entrée exécutif | 1, mis à jour en 5 | Livré, révisé au prompt 4, mis à jour au prompt 5, révisé au prompt 6 |
+| [docs/01-cadrage-et-nfr.md](docs/01-cadrage-et-nfr.md) | Périmètre, bounded contexts DDD, exigences non fonctionnelles, SLO/SLA, matrices de conformité | 1 | Livré, révisé aux prompts 2, 4, 5 et 6 |
+| [docs/02-architectures-couplees.md](docs/02-architectures-couplees.md) | Vue d'ensemble, 4 plans couplés, plans d'accès, flux réseau, haute disponibilité des données, reprise régionale | 1 | Livré, révisé aux prompts 2, 4, 5 et 6 |
+| [docs/03-donnees-et-flux.md](docs/03-donnees-et-flux.md) | Modèle de données, partitionnement, Sync Engine et IndexedDB, séquences critiques, FMEA | 2 | Livré, révisé aux prompts 4, 5 et 6 |
+| [api/openapi.yaml](api/openapi.yaml) | Contrat REST public, OpenAPI 3.1.0 | 3 | Livré, révisé aux prompts 4, 5 et 6 |
+| [api/asyncapi.yaml](api/asyncapi.yaml) | Contrat événementiel WebSocket et Kafka, AsyncAPI 3.0.0 | 3 | Livré, révisé aux prompts 4, 5 et 6 |
+| [docs/04-securite-mitre-finops.md](docs/04-securite-mitre-finops.md) | Défense en profondeur, couverture MITRE ATT&CK, arbitrages de sécurité, modèle FinOps | 4 | Livré, révisé aux prompts 5 et 6 |
 | [adr/001-uuidv7-et-idempotence.md](adr/001-uuidv7-et-idempotence.md) | ADR identifiants et idempotence | 4 | Livré |
-| [adr/002-centrifugo-vs-custom-ws.md](adr/002-centrifugo-vs-custom-ws.md) | ADR passerelle WebSocket | 4 | Livré, révisé au prompt 5 |
+| [adr/002-centrifugo-vs-custom-ws.md](adr/002-centrifugo-vs-custom-ws.md) | ADR passerelle WebSocket | 4 | Livré, révisé aux prompts 5 et 6 |
 | [adr/003-segregation-vpn-wireguard-bastion-suricata.md](adr/003-segregation-vpn-wireguard-bastion-suricata.md) | ADR accès d'exploitation | 4 | Livré, révisé au prompt 5 |
-| `PLAN.md` | Plan de réalisation sur 12 semaines en 4 phases | 6 | À venir |
+| [PLAN.md](PLAN.md) | Plan de réalisation sur 12 semaines en 4 phases | 6 | Livré |
 | [PROMPT.md](PROMPT.md) | Journal des prompts, tenu manuellement par l'auteur | — | Tenu par l'auteur |
 
 ## 7. Conventions d'identifiants
@@ -168,4 +176,5 @@ Références complémentaires citées par la spécification : RFC 7636 (PKCE), R
 | `F-xx`, `FX-xx` | Flux réseau autorisé, flux explicitement interdit | [02](docs/02-architectures-couplees.md) |
 | `PO-xx` | Point ouvert soumis à arbitrage | [01](docs/01-cadrage-et-nfr.md) |
 | `FM-xx` | Mode de défaillance de la matrice FMEA | [03](docs/03-donnees-et-flux.md) |
-| `S0`, `S2`, `P1-A` à `P1-C` ; `A1`, `A2`, `P1`, `P2` ; `O-xxx` | Scénarios de coût ; leviers d'arbitrage budgétaire ; options de réduction du coût de conservation | [04](docs/04-securite-mitre-finops.md) |
+| `S0`, `S2`, `P1-A` à `P1-C` ; `A1`, `A2`, `P1`, `P2` ; `O-xxx` | Scénarios de coût ; leviers d'arbitrage budgétaire ; options de réduction du coût (conservation, engagements) | [04](docs/04-securite-mitre-finops.md) |
+| `Lx.y`, `J-x`, `DEP-xx` et `DEP-FIN-01`, `R-xx` | Lot, jalon, dépendance externe ou financière, risque de réalisation | [PLAN.md](PLAN.md) |

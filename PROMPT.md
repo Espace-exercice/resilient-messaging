@@ -215,3 +215,53 @@ Effectue une revue d'architecture complète et croisée de l'ensemble du dépôt
 4. L'absence totale de code d'implémentation applicative ou d'infrastructure (`.ts`, `.js`, `.go`, `.sql`, `.tf`, `.hcl`), conformément au périmètre de l'exercice.
 
 Termine par un rapport de revue listant les corrections appliquées et les écarts signalés.
+
+## Prompt 6 — Décisions d’architecture et plan de dimensionnement
+### Prompt 6a — Décisions d’architecture et arbitrages de dimensionnement
+
+Les décisions suivantes sont définitives et à appliquer dans le plan de réalisation (sauf le point explicitement soumis à confirmation tarifaire) :
+
+1. Seuil d'A1 :
+La lecture à retenir est celle à 4850 Go correspondant à une occupation nominale de 69,5% avec :
+	- Alerte de capacité : 70 % ;
+	- Déclenchement de l'extension : 75 % ;
+	- Seuil critique : 80 % ;
+
+2. Jetons de souscription Centrifugo :
+Je t'autorise à les retirer de `CLAUDE.md` §3.4 et des contrats ou documents concernés. Le plan doit également refléter l'architecture choisie sans introduire de mécanisme d'autorisation parallèle.
+
+3. O-HIST (PO-08) :
+On va conserver ce levier. On conservera donc les données opérationnelles dans PostgreSQL pour les 7 derniers jours puis les données historiques des jours 8 à 30 archivées sur S3. Il faut donc également prévoir le plan de réalisation et la validation de cette évolution, notamment l'intégrité du transfert avant suppression des données sources et la préservation des contrats API.
+J'accepte l'exemption ciblée de NFR-PERF-05 pour les opérations portant sur des curseurs de plus de 7 jours (à ne pas étendre aux opérations sur les données récentes).
+
+4. Support AWS Business
+On va conserver AWS Business Support dans le coût complet de l'architecture et dans le suivi FinOps. Il faudra lors de la souscription et en fonction du tarif réellement souscrit, recalculer le coût mensuel complet des scénarios S2 et S2 sans A2. En attendant, le budget mensuel total reste plafonné à 15000 €, support inclus. Il faut également penser à rendre la confirmation tarifaire explicite dans le plan `PLAN.md` qui va suivre sous la forme d'une dépendance financière à lever avant validation du budget de production.
+
+### Prompt 6b — Plan de réalisation
+
+Rédige `PLAN.md`, la feuille de route de réalisation et de validation industrielle du projet sur 12 semaines en 4 phases. Place un diagramme de Gantt Mermaid en tête du document, puis précise pour chaque phase les livrables clés, les dépendances, le découpage d'exécution (équipe humaine et agents Claude Code pilotés par les contrats `api/`) et les critères d'acceptation chiffrés (Definition of Done), rattachés aux identifiants d'exigences de `docs/` :
+
+- **Phase 1 (semaines 1 à 3) — Fondations infrastructure, sécurité et réseau** : provisioning multi-AZ, NetworkPolicies Cilium en refus par défaut, ségrégation VPN WireGuard et Bastion durci avec IDS/IPS Suricata, Keycloak OAuth 2.1 + PKCE, KMS/HSM FIPS 140-3 niveau 3, mTLS SPIFFE/SPIRE, audit de durcissement CIS et Lynis.
+- **Phase 2 (semaines 4 à 6) — Cœur de messagerie modulaire et client web offline-first**, pilotés par `api/openapi.yaml` et `api/asyncapi.yaml` : microservices Node.js/TypeScript orientés domaines, Kafka `acks=all`, PostgreSQL partitionné (UUIDv7) sous Patroni, passerelle WebSocket Centrifugo, client React/MobX avec Sync Engine en Web Worker et IndexedDB chiffré via la WebCrypto API.
+- **Phase 3 (semaines 7 à 9) — Fonctionnalités étendues et observabilité** : groupes jusqu'à 500 membres, agrégation des pointeurs de lecture High-Water Mark, pièces jointes par URL pré-signées S3, observabilité complète (OpenTelemetry, ClickHouse, Loki), watchdog Falco eBPF (isolement automatique en moins de 2 s) et archivage d'audit immuable WORM sur S3 Object Lock.
+- **Phase 4 (semaines 10 à 12) — Validation industrielle** : campagne de tests de charge k6 (150 000 connexions WebSocket simultanées, 5 000 msg/s, latence E2E p99 < 200 ms), chaos engineering (coupure de Redis, bascule du primaire PostgreSQL sous Patroni avec vérification stricte de RPO = 0, perte d'une zone de disponibilité) et calibration FinOps ARM64/Graviton et KEDA (< 0,015 € / MAU / mois).
+
+## Prompt 7 — Libellé du budget et corrections du README
+
+1. Budget dans `CLAUDE.md` :
+Je t'autorise à modifier le libellé de la ligne budget du §4 de `CLAUDE.md`. Elle devient « Budget mensuel total (infrastructure et support AWS Business) ». La valeur ne change pas : < 15000 € par mois, soit < 0,015 € / MAU / mois. Aligne ensuite les autres livrables sur ce libellé :
+	- NFR-COST-02 porte ce budget total, avec la borne stricte de `CLAUDE.md` (« < » et non « ≤ ») et un renvoi au §4 ;
+	- NFR-COST-01 reste le suivi de l'infrastructure seule, comme contrainte moins forte ;
+	- même formulation dans `docs/04-securite-mitre-finops.md` (§5.10), dans le critère « Coût complet » de `PLAN.md` et dans le tableau des objectifs chiffrés du `README.md`.
+
+2. Corrections du `README.md` avant le push final :
+	- Remplace le titre anglais « Definition of Done » par un titre cohérent en français : « Critères d'acceptation d'un livrable de spécification ». Garde le terme consacré entre parenthèses dans le texte, comme dans `PLAN.md`. Complète la liste des critères : absence de code d'implémentation, noms et valeurs des §3.4 et §4 de `CLAUDE.md` avec le calcul des valeurs dérivées, 4 axes sur chaque `DEC-xx` et chaque ADR, exigences avec seuil et méthode de vérification, Mermaid validé par le parseur officiel, contrats validés par Redocly CLI et `@asyncapi/parser` avec des schémas communs identiques, liens relatifs valides, livrables remis en cohérence et statut à jour dans la cartographie. Termine par un renvoi vers `PLAN.md` pour les critères d'acceptation de la réalisation.
+	- Vérifie qu'aucun autre titre n'est resté en anglais. Le titre « Démarche Spec-Driven Development » devient « Démarche de développement piloté par la spécification ». Garde les noms de plans du §3.2 de `CLAUDE.md` et les termes consacrés.
+	- Corrige les erreurs du document :
+		- reformule l'étape 4 du chemin d'un message, devenue illisible ;
+		- ajoute le facteur de réplication 3 à l'étape 3 ;
+		- lève l'ambiguïté « S2 sans le pilot light réduit » en écrivant le cas d'échec de l'exercice A2 (15 204 €) ;
+		- mentionne la révision du §4 de `CLAUDE.md` dans la cartographie et dans la séquence de production ;
+		- ajoute `DEP-FIN-01` aux conventions d'identifiants.
+
+Valide les diagrammes Mermaid, les liens relatifs et l'absence d'emoji. Ne modifie pas `PROMPT.md` et ne commite rien.

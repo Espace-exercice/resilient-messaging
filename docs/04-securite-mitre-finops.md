@@ -2,10 +2,10 @@
 
 | Attribut | Valeur |
 | --- | --- |
-| Statut | Livré (prompt 4), révisé (prompt 5 : révocation des jetons temps réel, révocation d'un accès d'exploitation, cycle de vie des clés de signature, arbitrages budgétaires, coût complet d'exploitation) |
+| Statut | Livré (prompt 4), révisé (prompt 5 : révocation des jetons temps réel, révocation d'un accès d'exploitation, cycle de vie des clés de signature, arbitrages budgétaires, coût complet d'exploitation ; prompt 6 : arbitrages définitifs, scénario S2 retenu, plafond de 15 000 € support inclus) |
 | Référentiel | [CLAUDE.md](../CLAUDE.md) |
 | Documents liés | [README.md](../README.md), [01 — Cadrage et NFR](01-cadrage-et-nfr.md), [02 — Architectures couplées](02-architectures-couplees.md), [03 — Données et flux](03-donnees-et-flux.md), [ADR-001](../adr/001-uuidv7-et-idempotence.md), [ADR-002](../adr/002-centrifugo-vs-custom-ws.md), [ADR-003](../adr/003-segregation-vpn-wireguard-bastion-suricata.md) |
-| Identifiants introduits | `DEC-25` à `DEC-28`, `A1`, `A2`, `P1` (variantes `P1-A` à `P1-C`), `P2` (leviers d'arbitrage budgétaire), `O-IDX`, `O-KTS`, `O-HIST` (options de réduction du coût de conservation), `S0`, `S1` (retiré), `S2` (scénarios de coût) |
+| Identifiants introduits | `DEC-25` à `DEC-28`, `A1`, `A2`, `P1` (variantes `P1-A` à `P1-C`), `P2` (leviers d'arbitrage budgétaire), `O-IDX`, `O-KTS`, `O-HIST` (options de réduction du coût de conservation), `O-SP3` (option d'engagement à arbitrer), `S0`, `S1` (retiré), `S2` (scénarios de coût) |
 
 Ce document consolide la défense en profondeur de la plateforme, en évalue la couverture face à six techniques MITRE ATT&CK Enterprise et chiffre le coût mensuel de l'infrastructure au regard de NFR-COST-01. Les composants, flux (`F-xx`, `FX-xx`) et décisions (`DEC-xx`) cités sont définis dans [02 — Architectures couplées](02-architectures-couplees.md) ; les hypothèses de dimensionnement (`H-xx`) dans [01 — Cadrage et NFR](01-cadrage-et-nfr.md).
 
@@ -358,7 +358,7 @@ Sortie Internet de l'API (731,5 Go par jour) :
 | Remises temps réel `NewMessage` | 72 M messages (H-07) × 4 terminaux (H-13) × 1,2 Ko (1 Ko de H-08 et l'enveloppe) | 345,6 |
 | Pages de `GET /v1/sync` | 2 500 req/s × 14 400 s = 36 M pages × 5 Ko | 180,0 |
 | Réponses des routes d'écriture | (5 000 + 10 000 + 2 500) req/s × 14 400 s = 252 M, majorés à 259 M pour les routes de pièces jointes et les erreurs, × 0,5 Ko | 129,5 |
-| Jetons temps réel | 500 req/s × 14 400 s = 7,2 M × 4 Ko, majorant (jeton de connexion ; jetons de souscription sur le seul chemin de repli, DEC-23) | 28,8 |
+| Jetons temps réel | 500 req/s × 14 400 s = 7,2 M × 4 Ko, majorant (jeton de connexion, sans jeton de souscription, DEC-23) | 28,8 |
 | Rafraîchissements Keycloak | 500 req/s × 14 400 s = 7,2 M × 3 Ko | 21,6 |
 | Trames `StatusUpdate` | 130 M trames de 0,2 Ko, soit 1,8 par message envoyé | 26,0 |
 | Total | | 731,5 |
@@ -476,9 +476,9 @@ S0 = 15 739 € > 15 000 €, soit un dépassement de 739 € (4,9 %) et 0,0157 
 
 ### 5.6 Arbitrages des leviers
 
-| Levier | Arbitrage (prompt 5) | Effet retenu |
+| Levier | Arbitrage (prompts 5 et 6) | Effet retenu |
 | --- | --- | --- |
-| A1 | Accepté sous validation des performances, avec un seuil nominal d'occupation de 75 % et une alerte anticipée à 70 % | Volumes `pg-messages` de 4 850 Go au lieu de 5 000 Go : −70 $, soit −64 € |
+| A1 | Retenu au prompt 6, sous validation des performances : occupation nominale de 69,5 % en régime établi, alerte de capacité à 70 %, extension à 75 %, seuil critique à 80 % | Volumes `pg-messages` de 4 850 Go au lieu de 5 000 Go avec 30 jours dans PostgreSQL : −70 $, soit −64 €. Avec DEC-29, la même règle donne 1 150 Go (§5.8) |
 | A2 | Accepté sous condition suspensive : démonstration du RTO et du RPO régionaux par l'exercice décrit au §11.7 de [02](02-architectures-couplees.md) ; en cas d'échec, retour au dimensionnement de S0 | −408 $, soit −375 €, une fois la condition levée |
 | P1 | Refusé provisoirement : la rétention serveur reste de 30 jours (H-09) tant que le responsable produit ne l'a pas explicitement validée | Aucun ; chiffrages comparatifs ci-dessous |
 | P2 | Sans objet : la rétention des pièces jointes devient une politique propre de 30 jours (H-25) | Aucun |
@@ -495,7 +495,7 @@ Le scénario S1 du prompt 4 (A1 à 4 300 Go, A2 et P1, 14 332 €) est retiré.
 
 Le volume de 4 300 Go proposé au prompt 4 omettait la partition de marge et les tables de pointeurs : il dépassait le seuil nominal de 75 % dès le régime établi. Le volume retenu place le régime établi sous l'alerte anticipée, de sorte que chaque seuil garde un sens : 70 % signale une dérive de croissance, 75 % déclenche l'extension à chaud du volume, 80 % est critique. Le gain d'A1 se réduit en conséquence à 64 € par mois.
 
-Critères de validation, mesurés lors des tests de charge de la phase 2 sur des volumes remplis à 75 % :
+Critères de validation, mesurés lors des tests de charge de la phase 4 de [PLAN.md](../PLAN.md) sur des volumes remplis à 75 % :
 
 | Critère | Seuil | Méthode |
 | --- | --- | --- |
@@ -530,15 +530,15 @@ Effets mesurés par rapport à P1-B (15 675 €), chacun isolément :
 
 | Option | Contenu | Effet en $ / mois | Effet en € / mois | Effet sur la latence | Conditions |
 | --- | --- | ---: | ---: | --- | --- |
-| O-IDX | Index de déduplication (`sender_device_id`, `client_msg_id`) limité aux partitions du jour et de la veille, seules interrogées par DEC-18 ; facteur d'index estimé ramené de 1,5 à 1,33 | −267 | −247 | Aucun : la synchronisation utilise l'index (`conversation_id`, `msg_id`) | Index défini par partition et non sur la table parente ; facteur réel mesuré en phase 2 |
+| O-IDX | Index de déduplication (`sender_device_id`, `client_msg_id`) limité aux partitions du jour et de la veille, seules interrogées par DEC-18 ; facteur d'index estimé ramené de 1,5 à 1,33 | −267 | −247 | Aucun : la synchronisation utilise l'index (`conversation_id`, `msg_id`) | Index défini par partition et non sur la table parente ; facteur réel mesuré en phase 4 de [PLAN.md](../PLAN.md) (L4.4) |
 | O-KTS | Stockage hiérarchisé de Kafka (KIP-405) : 24 h sur les volumes des brokers, les 6 jours suivants sur S3 ; rétention totale de 7 jours inchangée (H-11) | −203 | −188 | Aucun pour les consommateurs à jour ; un rejeu au-delà de 24 h lit S3, avec un débit inférieur | Version de Kafka où le stockage hiérarchisé est en disponibilité générale ; greffon de stockage distant libre ; topics en suppression, sans compactage ; test de reconstruction de PostgreSQL depuis S3 |
-| O-HIST | Stockage historique : PostgreSQL conserve 7 jours ; les jours 8 à 30 sont exportés sur S3 en objets journaliers, groupés par hachage de `conversation_id` avec un index interne, soit 1 725 Go (75 Go par jour × 23 jours) répliqués à Francfort | −1 595 | −1 470 | Rattrapage au-delà de 7 jours servi par lectures partielles d'objets S3 : p99 visé < 500 ms par page, au lieu de 100 ms (NFR-PERF-05) | Exemption de NFR-PERF-05 pour les curseurs de plus de 7 jours, à décider ; seuls des messages stables sont exportés, ce qui ne touche pas au filigrane ; une partition n'est détachée qu'après réplication confirmée de son export à Francfort ; autorisation par objet inchangée (§3.4 de [03](03-donnees-et-flux.md)) ; suppression à 30 jours par règle de cycle de vie |
+| O-HIST | Stockage historique : PostgreSQL conserve 7 jours ; les jours 8 à 30 sont exportés sur S3 en objets journaliers, groupés par hachage de `conversation_id` avec un index interne, soit 1 725 Go (75 Go par jour × 23 jours) répliqués à Francfort | −1 595 | −1 470 | Rattrapage au-delà de 7 jours servi par lectures partielles d'objets S3 : p99 visé < 500 ms par page, au lieu de 100 ms (NFR-PERF-05) | Exemption de NFR-PERF-05 limitée aux curseurs de plus de 7 jours, arbitrée au prompt 6 (NFR-PERF-09) ; seuls des messages stables sont exportés, ce qui ne touche pas au filigrane ; une partition n'est détachée qu'après réplication confirmée de son export à Francfort ; autorisation par objet inchangée (§3.4 de [03](03-donnees-et-flux.md)) ; suppression à 30 jours par règle de cycle de vie |
 | Compression | Le chiffré MLS est pseudo-aléatoire, donc incompressible ; le gain se limite au WAL (`wal_compression`, déjà retenu au §5.3) et aux métadonnées | 0 | 0 | — | — |
 | Pièces jointes en Standard-IA à J+7 | Économie de stockage de 55 $ contre environ 219 $ de transitions (21,9 M objets par mois, au tarif des requêtes Standard-IA, de l'ordre de 0,01 $ par 1 000, relevé à Francfort) ; Intelligent-Tiering n'agit qu'après 30 jours sans accès, soit au-delà de H-25 | +164 | +151 | — | Non retenu |
 
-O-HIST est le seul levier dont l'ordre de grandeur remplace une réduction de la rétention : il économise trois fois ce que rapporterait P1-A, sans toucher au service rendu, au prix d'une latence de rattrapage plus élevée pour les terminaux hors ligne depuis plus de 7 jours. C'est un changement d'architecture : il modifierait DEC-17 et DEC-22 et ajouterait un composant d'export. Il n'est pas intégré à [02](02-architectures-couplees.md) et [03](03-donnees-et-flux.md) tant que PO-08 n'est pas tranché.
+O-HIST est le seul levier dont l'ordre de grandeur remplace une réduction de la rétention : il économise trois fois ce que rapporterait P1-A, sans toucher au service rendu, au prix d'une latence de rattrapage plus élevée pour les terminaux hors ligne depuis plus de 7 jours. C'est un changement d'architecture, retenu au prompt 6 : il est intégré par DEC-29 (§3.5 de [03](03-donnees-et-flux.md)), qui révise DEC-17 et DEC-22 et ajoute le composant `history-archiver`, avec l'exemption de NFR-PERF-05 limitée aux curseurs de plus de 7 jours (NFR-PERF-09).
 
-### 5.8 Scénario S2 recommandé
+### 5.8 Scénario S2 retenu
 
 | Scénario | Contenu | $ / mois | € / mois | € / MAU / mois | Écart au budget |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -584,7 +584,7 @@ Le volume `pg-messages` de S2 suit la règle d'A1 : 8 partitions × 96 Go (72 Go
 
 Démonstration : S2 = 2 611 + 326 + 1 573 + 467 + 310 + 5 481 + 307 + 2 501 = 13 576 € < 15 000 €, soit 0,0136 € par MAU et par mois < 0,015 €. La marge est de 1 424 € ; elle reste de 1 049 € si l'exercice d'A2 échoue.
 
-Conditions de S2 : levée de la condition suspensive d'A2 ; mesure du facteur d'index pour O-IDX ; disponibilité générale du stockage hiérarchisé de Kafka pour O-KTS ; décision d'architecture sur O-HIST, avec l'exemption de NFR-PERF-05 pour les curseurs de plus de 7 jours. Sans O-HIST, le budget n'est tenu qu'à 0,9 % près (S2a), marge insuffisante au regard de la sensibilité.
+S2 est retenu au prompt 6 (PO-08). O-HIST est acquis (DEC-29). Conditions restantes : levée de la condition suspensive d'A2 ; mesure du facteur d'index pour O-IDX ; disponibilité générale du stockage hiérarchisé de Kafka pour O-KTS. Sans O-HIST, le budget d'infrastructure ne serait tenu qu'à 0,9 % près (S2a).
 
 ### 5.9 Sensibilité de S2
 
@@ -595,10 +595,10 @@ Conditions de S2 : levée de la condition suspensive d'A2 ; mesure du facteur d'
 | Trafic +20 % (messages, sortie, inter-AZ, incréments KEDA) | +1 086 € | 14 662 € | Oui |
 | Trois téléchargements par pièce jointe au lieu de deux | +857 € | 14 433 € | Oui |
 | Échec de l'exercice d'A2 | +375 € | 13 951 € | Oui |
-| O-HIST non retenu (S2a) | +1 289 € | 14 865 € | Oui, à 0,9 % près |
-| O-HIST non retenu et trafic +20 % | +2 375 € | 15 951 € | Non |
+| O-HIST non validé, retour à 30 jours dans PostgreSQL (S2a) | +1 289 € | 14 865 € | Oui, à 0,9 % près |
+| O-HIST non validé et trafic +20 % | +2 375 € | 15 951 € | Non |
 
-La sortie Internet reste le premier facteur de risque : elle croît linéairement avec l'usage et n'est pas couverte par les engagements. La marge de S2 absorbe une croissance de trafic d'environ 26 % (1 424 € rapportés aux 1 086 € de +20 %).
+La sortie Internet reste le premier facteur de risque : elle croît linéairement avec l'usage et n'est pas couverte par les engagements. La marge de S2 sur le plafond d'infrastructure absorbe une croissance de trafic d'environ 26 % (1 424 € rapportés aux 1 086 € de +20 %). Ce tableau porte sur NFR-COST-01 ; sur le plafond support inclus de NFR-COST-02, la marge n'est que de 197 € (§5.10) et aucune de ces variations n'est absorbée.
 
 ### 5.10 Coût complet d'exploitation
 
@@ -611,7 +611,22 @@ NFR-COST-01 ne couvre que les services d'infrastructure AWS de production et de 
 | Coût complet chiffré | 17 117 € | 14 803 € | 15 204 € |
 | Coût complet par MAU et par mois | 0,0171 € | 0,0148 € | 0,0152 € |
 
-Le support Business est calculé sur la grille publique du palier (10 % des 10 000 premiers dollars de dépense mensuelle, 7 % de 10 000 à 80 000 $). Cette grille n'est pas issue des fichiers de prix du §5.2 et doit être confirmée à la souscription. Ce palier est le minimum compatible avec une exploitation 24 h sur 24 (support technique permanent, délai de réponse d'une heure pour un système de production en panne). Postes du coût complet non chiffrés ici : outillage d'astreinte et de gestion des incidents, environnements hors production, main-d'œuvre d'exploitation.
+Le prompt 6 plafonne le coût complet à moins de 15 000 € par mois, support inclus (NFR-COST-02, budget mensuel total du §4 de [CLAUDE.md](../CLAUDE.md)), en plus du plafond d'infrastructure de NFR-COST-01. Ce plafond est le plus contraignant. Tenue selon les conditions de S2, chaque ligne étant recalculée par le modèle complet :
+
+| Variante | Infrastructure | Support | Coût complet | Écart au plafond |
+| --- | ---: | ---: | ---: | ---: |
+| S2, toutes conditions levées | 13 576 € | 1 227 € | 14 803 € | −197 € (−1,3 %) |
+| S2 sans O-IDX (facteur d'index mesuré à 1,5) | 13 642 € | 1 232 € | 14 874 € | −126 € |
+| S2 sans O-KTS (stockage hiérarchisé indisponible) | 13 764 € | 1 240 € | 15 004 € | +4 € |
+| S2 sans O-IDX ni O-KTS | 13 830 € | 1 245 € | 15 075 € | +75 € |
+| S2 sans A2 (échec de l'exercice) | 13 951 € | 1 253 € | 15 204 € | +204 € |
+| S2 sans A2, sans O-IDX ni O-KTS | 14 205 € | 1 271 € | 15 476 € | +476 € |
+
+Après O-HIST, O-IDX ne rapporte plus que 66 € d'infrastructure par mois, l'index de déduplication ne portant plus que sur 8 partitions. Le plafond support inclus n'est donc tenu que si toutes les conditions de S2 sont levées, avec une marge de 197 €, inférieure à chacun des risques du §5.9 (taux de change, trafic). Il n'est pas tenu si l'exercice d'A2 échoue ; dans ce cas, les objectifs de résilience priment (§3.5 de [CLAUDE.md](../CLAUDE.md)) et le dépassement est porté à l'arbitrage (PO-09).
+
+Option à arbitrer, non retenue : **O-SP3**, engagement de 3 ans (Compute Savings Plan sans avance) sur les planchers de l'edge (3 c7g.xlarge), de Centrifugo (6 c7g.xlarge) et des services (3 m7g.xlarge), aujourd'hui engagés sur 1 an (DEC-28). Effet : 9 × 730 h × (0,1358 − 0,0962) $ + 3 × 730 h × (0,1444 − 0,1000) $ = 357 $, soit −329 € d'infrastructure et −23 € de support. Coûts complets avec O-SP3 : S2 14 451 € ; S2 sans A2 14 852 € ; S2 sans A2, sans O-IDX ni O-KTS 15 124 €. DEC-28 écartait cet engagement tant que les planchers n'étaient pas validés par les tests de charge ; ils le sont à l'issue de la phase 4 de [PLAN.md](../PLAN.md), qui porte la décision. Le risque est celui de DEC-28 : une dépense engagée pour 3 ans si la plateforme est arrêtée ou si les planchers baissent.
+
+Le support Business est calculé sur la grille publique du palier (10 % des 10 000 premiers dollars de dépense mensuelle, 7 % de 10 000 à 80 000 $). Cette grille n'est pas issue des fichiers de prix du §5.2. Sa confirmation est une dépendance financière à lever avant la validation du budget de production : le coût complet de S2 et de S2 sans A2 est alors recalculé sur le tarif souscrit (PO-09, [PLAN.md](../PLAN.md)). Ce palier est le minimum compatible avec une exploitation 24 h sur 24 (support technique permanent, délai de réponse d'une heure pour un système de production en panne). Postes du coût complet non chiffrés ici : outillage d'astreinte et de gestion des incidents, environnements hors production, main-d'œuvre d'exploitation.
 
 ### 5.11 Effet des leviers structurels
 
@@ -649,7 +664,7 @@ Décision : la capacité stable est couverte par des engagements dimensionnés s
 | FinOps | 2 879 € par mois d'économie par rapport à la demande (§5.11). Le Compute Savings Plan s'applique à toutes les familles et tailles d'instances d'une région : il ne fige pas le choix d'instance. |
 | Complexité d'implémentation | Un engagement de 3 ans engage la dépense si la plateforme est arrêtée ou migre ; ce risque est accepté pour la seule capacité de données, que tout scénario de poursuite conserve. Revue trimestrielle de la couverture et du taux d'utilisation des engagements. |
 
-Alternatives écartées : Savings Plan 3 ans sur l'ensemble du parc (planchers non encore validés par les tests de charge) ; instances Spot pour les incréments KEDA (interruptions pendant les pointes, au moment où la capacité est nécessaire ; à réexaminer pour les consommateurs non critiques après la phase 2).
+Alternatives écartées : Savings Plan 3 ans sur l'ensemble du parc (planchers non encore validés par les tests de charge) ; instances Spot pour les incréments KEDA (interruptions pendant les pointes, au moment où la capacité est nécessaire ; à réexaminer pour les consommateurs non critiques après la phase 4 de [PLAN.md](../PLAN.md)).
 
 ### 5.13 Gouvernance des coûts
 
@@ -657,9 +672,9 @@ Alternatives écartées : Savings Plan 3 ans sur l'ensemble du parc (planchers n
 | --- | --- | --- |
 | Attribution | Étiquettes obligatoires par contexte (`BC-xx`), par plan (P1 à P4) et par environnement, imposées par politique d'étiquetage AWS Organizations | 100 % des ressources étiquetées |
 | Suivi | Rapport mensuel AWS Cost Explorer par étiquette ; indicateur de coût par MAU | Écart au modèle > 5 % sur un poste : analyse |
-| Alerte | AWS Budgets sur le budget mensuel ; détection d'anomalies de coût par service | Alerte à 80 % et 100 % du budget prévisionnel |
+| Alerte | AWS Budgets sur le coût complet mensuel, support inclus ; détection d'anomalies de coût par service | Alerte à 80 % et 100 % du plafond de 15 000 € |
 | Engagements | Revue trimestrielle de la couverture et de l'utilisation des Savings Plans et réservations | Utilisation < 95 % : redimensionnement |
-| Recalage | Mise à jour du modèle après les tests de charge (phase 2), puis à chaque révision des prix publics | Écart du coût par MAU > 0,001 € : mise à jour de ce document |
+| Recalage | Mise à jour du modèle après les tests de charge (phase 4 de [PLAN.md](../PLAN.md)) et à la souscription du support, puis à chaque révision des prix publics | Écart du coût par MAU > 0,001 € : mise à jour de ce document |
 
 ## 6. Index
 
@@ -671,5 +686,6 @@ Alternatives écartées : Savings Plan 3 ans sur l'ensemble du parc (planchers n
 | DEC-28 | Politique d'engagement et d'optimisation du socle d'infrastructure | §5.12 |
 | A1, A2, P1 (P1-A à P1-C), P2 | Leviers d'arbitrage budgétaire | §5.6 |
 | O-IDX, O-KTS, O-HIST | Options de réduction du coût de conservation | §5.7 |
+| O-SP3 | Option d'engagement de 3 ans sur les planchers, à arbitrer | §5.10 |
 | S0, S2 | Scénarios de coût (S1, retiré au prompt 5) | §5.4, §5.8 |
 | F-36, F-37 | Flux de révocation automatique des pairs WireGuard | §3.8 et §9.1 de [02](02-architectures-couplees.md) |

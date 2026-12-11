@@ -75,7 +75,7 @@ Ces noms sont repris à l'identique dans les diagrammes, le texte et les contrat
 | Pointeur de lecture | `PUT /v1/conversations/{conversation_id}/read-pointer`, champ `last_read_msg_id` |
 | Accusés de remise | `POST /v1/delivery-acks`, au plus 100 couples `conversation_id` et `last_delivered_msg_id` |
 | Pièces jointes | `POST /v1/attachments/presigned-url`, `GET /v1/attachments/{attachment_id}/download-url` |
-| Jetons temps réel | `POST /v1/realtime/tokens` (jeton de connexion Centrifugo et jetons de souscription aux canaux `conversation:{conversation_id}`) |
+| Jetons temps réel | `POST /v1/realtime/tokens` (jeton de connexion Centrifugo ; les souscriptions aux canaux `personal:#{user_id}` et `conversation:{conversation_id}` sont établies côté serveur, sans jeton de souscription) |
 | Canal WebSocket personnel | `personal:#{user_id}` (événements propres à l'utilisateur, synchronisation entre ses terminaux) |
 | Canal WebSocket de conversation | `conversation:{conversation_id}` (`NewMessage`, `StatusUpdate`) |
 | Topics Kafka | `msg` (`NewMessage`) et `read_pointers` (`DeliveryAck`, `ReadPointer`), clé de partition `conversation_id`, en-tête W3C `traceparent` |
@@ -83,7 +83,7 @@ Ces noms sont repris à l'identique dans les diagrammes, le texte et les contrat
 | Erreurs HTTP | RFC 9457, schéma `ProblemDetails`, type `application/problem+json` |
 | Limitation de débit | En-têtes `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, `Retry-After` |
 
-Vigilance sur les jetons temps réel : Centrifugo ne vérifie un jeton qu'à l'établissement de la connexion ou de la souscription, alors qu'une connexion WebSocket peut durer bien au-delà de la validité du jeton. Tout livrable qui utilise ces jetons précise leur durée de vie, leur renouvellement sur une connexion établie et leur révocation (retrait d'un membre, révocation d'un terminal ou d'un compte), sans dépendre de leur seule expiration.
+Vigilance sur les jetons temps réel : Centrifugo ne vérifie un jeton qu'à l'établissement de la connexion, alors qu'une connexion WebSocket peut durer bien au-delà de la validité du jeton. Tout livrable qui utilise ces jetons précise leur durée de vie, leur renouvellement sur une connexion établie et leur révocation (retrait d'un membre, révocation d'un terminal ou d'un compte), sans dépendre de leur seule expiration.
 
 ### 3.5 Contrats et résilience
 
@@ -107,7 +107,7 @@ Vigilance sur les jetons temps réel : Centrifugo ne vérifie un jeton qu'à l'�
 | Pièces jointes | ≤ 100 Mio par fichier ; URL pré-signées valides 300 s ; purge des objets orphelins après 24 h |
 | Isolement d'un pod compromis | < 2 s (Falco eBPF) |
 | Délestage | Niveaux N1, N2 et N3 déclenchés à 10 000, 50 000 et 200 000 messages de lag Kafka |
-| Budget d'infrastructure | < 15 000 € par mois, soit < 0,015 € / MAU / mois |
+| Budget mensuel total (infrastructure et support AWS Business) | < 15 000 € par mois, soit < 0,015 € / MAU / mois |
 
 ## 5. Conventions de rédaction
 
